@@ -6,11 +6,17 @@ int main(int argc, char **argv) {
     NOB_GO_REBUILD_URSELF(argc, argv);
 
     const char *extension_src = ".c";
-    const char *extension_exec = ".exe";
-
+#ifdef _WIN32
     const char *regression_path = "examples\\";
     const char *output_path = "examples\\";
-    
+    const char *extension_exec = ".exe";
+    const char *compare_util = "fc";
+#else
+    const char *regression_path = "examples/";
+    const char *output_path = "examples/";
+    const char *extension_exec = ".a";
+    const char *compare_util = "diff";
+#endif
     const char *regression_files[REGRESSION_COUNT] = {"number_arithmetic","symbol_and_number_arithmetic","calculus","evaluation"};
     const char *regression_str = ".regression";
     const char *output_str = ".output";
@@ -35,9 +41,11 @@ int main(int argc, char **argv) {
         sprintf(exec_file, "%s%s%s",regression_path,regression_files[i],extension_exec);
         nob_cmd_append(&cmd,
             "gcc", "-g", "-w", src_file,
-            "-I", "C:/vcpkg/installed/x64-mingw-static/include",
-            "-L", "C:/vcpkg/installed/x64-mingw-static/lib",
-            "-lgmp", "-static",
+//            "-I", "C:/vcpkg/installed/x64-mingw-static/include",
+//            "-L", "C:/vcpkg/installed/x64-mingw-static/lib",
+            "-lgmp",
+            // "-static",
+            "-lm",
             "-o", exec_file
         );
 
@@ -124,7 +132,8 @@ int main(int argc, char **argv) {
             char regression_file[256];
             sprintf(regression_file, "%s%s%s%s",regression_path,regression_files[i],regression_str,extension_data);
 
-            nob_cmd_append(&cmd, "fc", output_file, regression_file);
+
+            nob_cmd_append(&cmd, compare_util, output_file, regression_file);
             bool ok = nob_cmd_run_sync_and_reset(&cmd);
             if (!ok) {
                 nob_log(NOB_ERROR, "Regression test failed. Differences found.");

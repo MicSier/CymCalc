@@ -1,10 +1,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #define CYMCALC_IMPLEMENTATION
-#include "..\cymcalc.h"
 
 #ifdef _WIN32
 #include <windows.h>
+#include "..\cymcalc.h"
+#else
+#include "../cymcalc.h"
 #endif
 
 void setup_utf8_console() {

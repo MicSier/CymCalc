@@ -1,7 +1,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #define CYMCALC_IMPLEMENTATION
+#ifdef _WIN32
 #include "..\cymcalc.h"
+#else
+#include "../cymcalc.h"
+#endif
 
 #ifdef _WIN32
 #include <windows.h>

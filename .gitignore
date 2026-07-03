@@ -1,5 +1,6 @@
 # Ignore exec file
 *.exe
+*.a
 *.old
 # Editor trash
 .vscode
