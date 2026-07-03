@@ -5,6 +5,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <math.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -70,16 +71,51 @@ typedef struct {
     // For arena bookkeeping
     bool used;
 
-} Expr;
+} Expr0;
+
+typedef struct {
+    ExprType type;
+    uint32_t ctx;
+} Expr1;
+
+#define NEW_EXPR;
+#ifdef NEW_EXPR
+typedef Expr1 Expr;
+#else
+typedef Expr0 Expr;
+#endif
 
 #define MAX_EXPR_COUNT 10000
 #define INVALID_INDEX ((size_t)-1)
 
 typedef struct {
+    mpq_t pool[MAX_EXPR_COUNT];
+    int used;
+} NumArena;
+
+typedef struct {
+    char* pool[MAX_EXPR_COUNT];
+    int used;
+} SymArena;
+
+typedef struct {
     Expr pool[MAX_EXPR_COUNT];
     int free_list[MAX_EXPR_COUNT]; // indices of free slots
     int free_count;                // number of free slots available
-} ExprArena;
+} ExprArena0;
+
+typedef struct {
+    Expr pool[MAX_EXPR_COUNT];
+    NumArena nums;
+    SymArena syms;
+    int used;
+} ExprArena1;
+
+#ifdef NEW_EXPR
+typedef ExprArena1 ExprArena;
+#else
+typedef ExprArena0 ExprArena;
+#endif
 
 
 //-----------------------------------------------
@@ -89,17 +125,17 @@ typedef struct {
 ExprIndex expr_number(ExprArena* arena, char* num_str);
 ExprIndex expr_number_mpq(ExprArena* arena, const mpq_t value);
 ExprIndex expr_symbol(ExprArena* arena, char* name);
-ExprIndex expr_add(ExprArena* arena, ExprIndex left, ExprIndex right);
-ExprIndex expr_mul(ExprArena* arena, ExprIndex left, ExprIndex right);
-ExprIndex expr_pow(ExprArena* arena, ExprIndex base, ExprIndex exponent) ;
-ExprIndex expr_func(ExprArena* arena,FuncType f, ExprIndex arg);
+ExprIndex expr_add(ExprArena* arena, int arity);
+ExprIndex expr_mul(ExprArena* arena, int arity);
+ExprIndex expr_pow(ExprArena* arena);
+ExprIndex expr_func(ExprArena* arena, FuncType f);
 
 ExprIndex expr_div(ExprArena* arena, ExprIndex numerator, ExprIndex denominator);
 ExprIndex expr_sub(const Expr* a, const Expr* b);
 
 // Calculus operators
-ExprIndex expr_diff(ExprArena* arena, ExprIndex e, const char* symbol_name);
-ExprIndex expr_int(ExprArena* arena, ExprIndex e, const char* symbol_name);
+ExprIndex expr_diff(ExprArena* arena, const char* symbol_name);
+ExprIndex expr_int(ExprArena* arena, const char* symbol_name);
 
 // Unary operators
 Expr* expr_neg(const Expr* a);
@@ -157,60 +193,53 @@ char* expr_to_string(const Expr* e);
 #ifdef CYMCALC_IMPLEMENTATION
 
 void expr_arena_init(ExprArena* arena) {
-    arena->free_count = MAX_EXPR_COUNT;
-    for (size_t i = 0; i < MAX_EXPR_COUNT; i++) {
-        arena->pool[i].used = false;
-        arena->free_list[i] = MAX_EXPR_COUNT - 1 - i;  // Reverse order free list for better locality
-    }
+    arena->used = 0;
 }
 
 ExprIndex expr_arena_alloc(ExprArena* arena) {
-    if (arena->free_count == 0) {
+    if (arena->used == MAX_EXPR_COUNT) {
         fprintf(stderr, "ExprArena out of memory!\n");
         exit(1);
     }
-    size_t index = arena->free_list[--arena->free_count];
+    size_t index = arena->used;
     Expr* e = &arena->pool[index];
-    e->used = true;
-    // Clear or init union fields if needed (especially mpq_t)
-    memset(&e->data, 0, sizeof(e->data));
+    arena->used++;
+    memset(&e->ctx, 0, sizeof(e->ctx));
     return index;
 }
 
 void expr_arena_free(ExprArena* arena, ExprIndex index) {
-    if (index == INVALID_INDEX || !arena->pool[index].used) return;
+    if (index == INVALID_INDEX || index >= arena->used) return;
     Expr* e = &arena->pool[index];
     // Free internal allocated data depending on type:
     switch (e->type) {
         case EXPR_NUMBER:
-            mpq_clear(e->data.value);
+            mpq_clear(arena->nums.pool[e->ctx]);
+            arena->nums.used--;
+            arena->used--;
             break;
         case EXPR_SYMBOL:
-            free(e->data.name);
-            break;
         case EXPR_DIFF:
-            free(e->data.diff.var);
-            break;
         case EXPR_INT:
-            free(e->data.integral.var);
+            free(arena->syms.pool[e->ctx]);
+            arena->syms.used--;
+            arena->used--;
             break;
         default:
             break;
     }
-    e->used = false;
-    arena->free_list[arena->free_count++] = index;
 }
 
 void expr_arena_clear(ExprArena* arena) {
-    for (size_t i = 0; i < MAX_EXPR_COUNT; i++) {
-        if (arena->pool[i].used) {
-            expr_arena_free(arena, i);
-        }
-    }
+
+    while(arena->used > 0)
+        expr_arena_free(arena, arena->used-1);
+
 }
 
+
 Expr* expr_at(ExprArena* arena, ExprIndex index) {
-    if (index == INVALID_INDEX || index >= MAX_EXPR_COUNT || !arena->pool[index].used) {
+    if (index == INVALID_INDEX || index >= arena->used) {
         printf("error out of range expr index %d\n",index);
         exit(1);
         //return NULL;
@@ -223,18 +252,15 @@ ExprIndex expr_number(ExprArena* arena, char* num_str) {
     Expr* num_expr = expr_at(arena,idx);
     num_expr->type = EXPR_NUMBER;
 
-    mpq_init(num_expr->data.value);
-    mpq_t num;
-    mpq_init(num);
+    mpq_init(arena->nums.pool[arena->nums.used]);
 
-    if (mpq_set_str(num, num_str, 10) != 0) {
+    if (mpq_set_str(arena->nums.pool[arena->nums.used], num_str, 10) != 0) {
         fprintf(stderr, "Invalid rational string: %s\n", num_str);
         exit(1);
     }
-    mpq_canonicalize(num);
-    mpq_set(num_expr->data.value, num);
-    mpq_clear(num);
-
+    mpq_canonicalize(arena->nums.pool[arena->nums.used]);
+    num_expr->ctx = arena->nums.used;
+    arena->nums.used++;
     return idx;
 }
 
@@ -242,50 +268,43 @@ ExprIndex expr_symbol(ExprArena* arena, char* name) {
     ExprIndex idx = expr_arena_alloc(arena);
     Expr* sym_expr = expr_at(arena,idx);
     sym_expr->type = EXPR_SYMBOL;
-    sym_expr->data.name = strdup(name);
-    if (!sym_expr->data.name) {
-        fprintf(stderr, "Out of memory\n");
-        exit(1);
-    }
+    arena->syms.pool[arena->syms.used] = strdup(name);
+    sym_expr->ctx = arena->syms.used;
+    arena->syms.used++;
     return idx;
 }
 
-ExprIndex expr_add(ExprArena* arena, ExprIndex left, ExprIndex right) {
+ExprIndex expr_add(ExprArena* arena, int arity) {
     ExprIndex idx = expr_arena_alloc(arena);
     Expr* add_expr = expr_at(arena,idx);
-    add_expr->type = EXPR_ADD;
 
-    add_expr->data.binop.left  = left;
-    add_expr->data.binop.right = right;
+    add_expr->type = EXPR_ADD;
+    add_expr->ctx = arity;
 
     return idx;
 }
 
-ExprIndex expr_mul(ExprArena* arena, ExprIndex left, ExprIndex right) {
+ExprIndex expr_mul(ExprArena* arena, int arity) {
     ExprIndex idx = expr_arena_alloc(arena);
     Expr* mul_expr= expr_at(arena,idx);
 
     mul_expr->type = EXPR_MUL;
-
-    mul_expr->data.binop.left  = left;
-    mul_expr->data.binop.right = right;
+    mul_expr->ctx = arity;
 
     return idx;
 }
 
-ExprIndex expr_pow(ExprArena* arena, ExprIndex base, ExprIndex exponent) {
+ExprIndex expr_pow(ExprArena* arena) {
     ExprIndex idx = expr_arena_alloc(arena);
     Expr* pow_expr= expr_at(arena,idx);
 
     pow_expr->type = EXPR_POW;
-
-    pow_expr->data.binop.left  = base;
-    pow_expr->data.binop.right = exponent;
+    pow_expr->ctx = 0;
 
     return idx;
 }
 
-ExprIndex expr_func(ExprArena* arena,FuncType f, ExprIndex arg) {
+ExprIndex expr_func(ExprArena* arena, FuncType f) {
     ExprIndex idx = expr_arena_alloc(arena);
     Expr* fun_expr = expr_at(arena,idx);
 
@@ -300,29 +319,31 @@ ExprIndex expr_func(ExprArena* arena,FuncType f, ExprIndex arg) {
             fprintf(stderr, "Unknown function type: %d\n", f);
             exit(1);
     }
-    fun_expr->data.func.func = f;
-    fun_expr->data.func.arg  = arg;
+    fun_expr->ctx = f;
 
     return idx;
 }
 
-ExprIndex expr_diff(ExprArena* arena, ExprIndex f, const char* var) {
+ExprIndex expr_diff(ExprArena* arena, const char* var) {
     //if (!(false) || !var) return NULL;
     ExprIndex idx = expr_arena_alloc(arena);
     Expr* e = expr_at(arena,idx);
     e->type = EXPR_DIFF;
-    e->data.diff.inner = f;
-    e->data.diff.var = strdup(var);
+    //arena->syms.pool[arena->syms.used]= strdup(var);
+    strcpy(arena->syms.pool[arena->syms.used], var);
+    e->ctx = arena->syms.used;
+    arena->syms.used++;
     return idx;
 }
 
-ExprIndex expr_int(ExprArena* arena, ExprIndex f, const char* var) {
+ExprIndex expr_int(ExprArena* arena, const char* var) {
     //if (!(false) || !var) return NULL;
     ExprIndex idx = expr_arena_alloc(arena);
     Expr* e = expr_at(arena,idx);
     e->type = EXPR_INT;
-    e->data.diff.inner = f;
-    e->data.diff.var = strdup(var);
+    strcpy(arena->syms.pool[arena->syms.used], var);
+    e->ctx = arena->syms.used;
+    arena->syms.used++;
     return idx;
 }
 
@@ -334,62 +355,55 @@ void expr_print(ExprArena* arena, ExprIndex idx) {
     }
     switch (e->type) {
         case EXPR_NUMBER:
-            gmp_printf("%Qd", e->data.value);
+            gmp_printf("%Qd", arena->nums.pool[e->ctx]);
             break;
         case EXPR_SYMBOL:
-            printf("%s", e->data.name);
+            printf("%s", arena->syms.pool[e->ctx]);
             break;
         case EXPR_ADD:
             printf("(");
-            expr_print(arena, e->data.binop.left);
             printf(" + ");
-            expr_print(arena, e->data.binop.right);
+            printf("%d", e->ctx);
             printf(")");
             break;
         case EXPR_MUL:
             printf("(");
-            expr_print(arena, e->data.binop.left);
             printf(" * ");
-            expr_print(arena, e->data.binop.right);
+            printf("%d", e->ctx);
             printf(")");
             break;
         case EXPR_POW:
             printf("(");
-            expr_print(arena, e->data.binop.left);
             printf(" ^ ");
-            expr_print(arena, e->data.binop.right);
             printf(")");
             break;
         case EXPR_FUNC:
-            switch (e->data.func.func) {
+            printf("(");
+            switch (e->ctx) {
                 case FUNC_SIN: printf("sin"); break;
                 case FUNC_COS: printf("cos"); break;
                 case FUNC_EXP: printf("exp"); break;
                 case FUNC_LOG: printf("log"); break;
                 default:
-                    fprintf(stderr, "Unknown function type: %d\n", e->data.func.func);
+                    fprintf(stderr, "Unknown function type: %d\n", e->ctx);
                     exit(1);
             }
-            printf("(");
-            expr_print(arena, e->data.func.arg);
             printf(")");
             break;
         case EXPR_DIFF:
         {
-            const char* var = e->data.diff.var;
+            const char* var = arena->syms.pool[e->ctx];
 
-            printf("d/d%s", var);
             printf("(");
-            expr_print(arena, e->data.diff.inner);
+            printf("d/d%s", var);
             printf(")");
             break;
         }
         case EXPR_INT:
         {
-            const char* var = e->data.integral.var;
-            printf( "∫");
+            const char* var = arena->syms.pool[e->ctx];
             printf("(");
-            expr_print(arena, e->data.integral.inner);
+            printf( "∫");
             printf(")");
             printf( "d%s",var);
             break;
@@ -516,16 +530,7 @@ FuncType expr_ftype(ExprArena* arena, ExprIndex idx) {
         fprintf(stderr, "expr_value: not a function\n");
         exit(1);
     }
-    return e->data.func.func;
-}
-
-ExprIndex expr_arg(ExprArena* arena, ExprIndex idx) {
-    Expr* e = expr_at(arena, idx);
-    if (!e || e->type != EXPR_FUNC) {
-        fprintf(stderr, "expr_value: not a function\n");
-        exit(1);
-    }
-    return e->data.func.arg;
+    return e->ctx;
 }
 
 mpq_t* expr_value(ExprArena* arena, ExprIndex idx) {
@@ -534,7 +539,7 @@ mpq_t* expr_value(ExprArena* arena, ExprIndex idx) {
         fprintf(stderr, "expr_value: not a number\n");
         exit(1);
     }
-    return &e->data.value;
+    return &(arena->nums.pool[e->ctx]);
 }
 
 char* expr_name(ExprArena* arena, ExprIndex idx) {
@@ -543,25 +548,7 @@ char* expr_name(ExprArena* arena, ExprIndex idx) {
         fprintf(stderr, "expr_value: not a number\n");
         exit(1);
     }
-    return e->data.name;
-}
-
-ExprIndex expr_left(ExprArena* arena, ExprIndex idx) {
-    Expr* e = expr_at(arena, idx);
-    if (!e || (e->type != EXPR_MUL && e->type != EXPR_ADD && e->type != EXPR_POW)) {
-        fprintf(stderr, "expr_value: not a binop %d \n", e->type);
-        exit(1);
-    }
-    return e->data.binop.left;
-}
-
-ExprIndex expr_right(ExprArena* arena, ExprIndex idx) {
-    Expr* e = expr_at(arena, idx);
-    if (!e || e->type != EXPR_MUL && e->type != EXPR_ADD && e->type != EXPR_POW) {
-        fprintf(stderr, "expr_value: not a binop %d \n", e->type);
-        exit(1);
-    }
-    return e->data.binop.right;
+    return &(arena->syms.pool[e->ctx]);
 }
 
 ExprIndex expr_add_numbers(ExprArena* arena, ExprIndex a_idx, ExprIndex b_idx) {
