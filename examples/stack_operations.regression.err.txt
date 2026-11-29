@@ -1,1 +1,1 @@
-Power rule for general expressions not implemented yet.
+Couldn't resolve integration for expression: (x * sin(x))

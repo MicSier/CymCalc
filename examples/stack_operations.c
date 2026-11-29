@@ -201,14 +201,25 @@ int main() {
         ExprIndex l = expr_int(&a, "x");
         show(&a, "∫log(x) dx", expr_simplify(&a, l));
 
-        // a failed operation leaves the stack untouched
+        // general power rule
         expr_symbol(&a, "x");
         expr_symbol(&a, "x");
         ExprIndex xx = expr_pow(&a);
+        show(&a, "d/dx x^x", expr_simplify(&a, expr_differentiate(&a, xx, "x")));
+        expr_symbol(&a, "y");
+        expr_number(&a, "3");
+        expr_pow(&a);
+        show(&a, "d/dx y^3", expr_simplify(&a, expr_diff(&a, "x")));
+
+        // a failed operation leaves the stack untouched
+        expr_symbol(&a, "x");
+        expr_symbol(&a, "x");
+        expr_func(&a, FUNC_SIN);
+        ExprIndex xs = expr_mul(&a, 2);
         before = a.used;
-        ExprIndex bad = expr_differentiate(&a, xx, "x");
-        printf("d/dx x^x: %s\n", bad == INVALID_INDEX ? "not supported" : "supported");
-        check_clean(&a, "failed differentiate", before, bad);
+        ExprIndex bad = expr_integrate(&a, xs, "x");
+        printf("∫ x*sin(x) dx: %s\n", bad == INVALID_INDEX ? "not supported" : "supported");
+        check_clean(&a, "failed integrate", before, bad);
         expr_arena_clear(&a);
     }
 

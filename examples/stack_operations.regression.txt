@@ -57,8 +57,10 @@ p' simplified = ((x * cos(x) * exp(x)) + (exp(x) * sin(x)) + (x * exp(x) * sin(x
   simplified = (2/3 * (x ^ 3))
 ∫x^-1 dx = log(x)
 ∫log(x) dx = ((-1 * x) + (x * log(x)))
-d/dx x^x: not supported
-  failed differentiate: pushed 0 nodes, result has 0, result on top: yes
+d/dx x^x = ((x ^ x) * (1 + log(x)))
+d/dx y^3 = 0
+∫ x*sin(x) dx: not supported
+  failed integrate: pushed 0 nodes, result has 0, result on top: yes
 ----------------------------------------------------
  Example: Canonical form
 ----------------------------------------------------
