@@ -142,6 +142,8 @@ const char* expr_name(const ExprArena* arena, ExprIndex idx);          // SYMBOL
 FuncType expr_ftype(const ExprArena* arena, ExprIndex idx);            // EXPR_FUNC only
 
 int expr_equal(const ExprArena* arena, ExprIndex a_idx, ExprIndex b_idx);
+// Canonical total order (<0, 0, >0); this is the order simplify sorts operands in.
+int expr_compare(const ExprArena* arena, ExprIndex a_idx, ExprIndex b_idx);
 
 //-----------------------------------------------
 // Core Operations (push result, return its root)
@@ -1144,114 +1146,546 @@ ExprIndex expr_integrate(ExprArena* a, ExprIndex e, const char* var) {
 }
 
 //-----------------------------------------------
+// Canonical ordering
+//-----------------------------------------------
+// A total order on simplified expressions. It follows the ordering in Cohen,
+// "Computer Algebra and Symbolic Computation", except that symbols always sort
+// before function applications, so polynomial parts print first:
+//   - numbers come first, by value; symbols by name
+//   - functions by name, then argument
+//   - sums and products compare operands from the last one backwards, and
+//     when one runs out the shorter one is smaller
+//   - powers compare bases, then exponents
+//   - a product is compared with a non-product v as if v were the product (v),
+//     a power with a non-power v as if v were v^1, a sum with v as the sum (v)
+
+static int cc_sign(int c) {
+    return (c > 0) - (c < 0);
+}
+
+static int cc_cmp_lists(const ExprArena* a, const ExprIndex* us, uint32_t nu,
+                        const ExprIndex* vs, uint32_t nv) {
+    while (nu > 0 && nv > 0) {
+        int c = expr_compare(a, us[--nu], vs[--nv]);
+        if (c) return c;
+    }
+    return (nu > nv) - (nu < nv);
+}
+
+// n-ary node u against v viewed as a one-operand node of the same kind
+static int cc_cmp_nary_vs(const ExprArena* a, ExprIndex u, ExprIndex v) {
+    ExprIndex buf[CC_KIDS_INLINE];
+    uint32_t n;
+    ExprIndex* kids = cc_kids(a, u, &n, buf);
+    int c = cc_cmp_lists(a, kids, n, &v, 1);
+    cc_kids_free(kids, buf);
+    return c;
+}
+
+// power u against v^1
+static int cc_cmp_pow_vs(const ExprArena* a, ExprIndex u, ExprIndex v) {
+    int c = expr_compare(a, expr_child(a, u, 0), v);
+    if (c) return c;
+    ExprIndex ex = u - 1;
+    if (cc_is(a, ex, EXPR_NUMBER)) return cc_sign(mpq_cmp_si(*cc_num(a, ex), 1, 1));
+    return 1; // symbolic exponents sort after numeric ones
+}
+
+static int cc_kind_rank(ExprType t) {
+    switch (t) {
+        case EXPR_SYMBOL: return 0;
+        case EXPR_FUNC:   return 1;
+        case EXPR_DIFF:   return 2;
+        case EXPR_INT:    return 3;
+        default:          return 4;
+    }
+}
+
+int expr_compare(const ExprArena* a, ExprIndex u, ExprIndex v) {
+    if (u == v) return 0;
+    ExprType tu = a->pool[u].type, tv = a->pool[v].type;
+
+    if (tu == EXPR_NUMBER && tv == EXPR_NUMBER) return cc_sign(mpq_cmp(*cc_num(a, u), *cc_num(a, v)));
+    if (tu == EXPR_NUMBER) return -1;
+    if (tv == EXPR_NUMBER) return 1;
+
+    if (tu == tv) {
+        switch (tu) {
+            case EXPR_SYMBOL:
+                return cc_sign(strcmp(cc_sym(a, u), cc_sym(a, v)));
+            case EXPR_ADD:
+            case EXPR_MUL: {
+                ExprIndex ubuf[CC_KIDS_INLINE], vbuf[CC_KIDS_INLINE];
+                uint32_t nu, nv;
+                ExprIndex* us = cc_kids(a, u, &nu, ubuf);
+                ExprIndex* vs = cc_kids(a, v, &nv, vbuf);
+                int c = cc_cmp_lists(a, us, nu, vs, nv);
+                cc_kids_free(us, ubuf);
+                cc_kids_free(vs, vbuf);
+                return c;
+            }
+            case EXPR_POW: {
+                int c = expr_compare(a, expr_child(a, u, 0), expr_child(a, v, 0));
+                return c ? c : expr_compare(a, u - 1, v - 1);
+            }
+            case EXPR_FUNC: {
+                int c = strcmp(func_type_name((FuncType)a->pool[u].ctx),
+                               func_type_name((FuncType)a->pool[v].ctx));
+                return c ? cc_sign(c) : expr_compare(a, u - 1, v - 1);
+            }
+            case EXPR_DIFF:
+            case EXPR_INT: {
+                int c = strcmp(cc_sym(a, u), cc_sym(a, v));
+                return c ? cc_sign(c) : expr_compare(a, u - 1, v - 1);
+            }
+            default:
+                return 0;
+        }
+    }
+
+    if (tu == EXPR_MUL) return cc_cmp_nary_vs(a, u, v);
+    if (tv == EXPR_MUL) return -cc_cmp_nary_vs(a, v, u);
+    if (tu == EXPR_POW) return cc_cmp_pow_vs(a, u, v);
+    if (tv == EXPR_POW) return -cc_cmp_pow_vs(a, v, u);
+    if (tu == EXPR_ADD) return cc_cmp_nary_vs(a, u, v);
+    if (tv == EXPR_ADD) return -cc_cmp_nary_vs(a, v, u);
+    return cc_sign(cc_kind_rank(tu) - cc_kind_rank(tv));
+}
+
+//-----------------------------------------------
 // Simplification
 //-----------------------------------------------
+// expr_simplify produces a canonical form:
+//   - sums and products are flattened; numbers are folded into one constant
+//     (first operand of a sum) or one coefficient (first operand of a product)
+//   - like terms combine:   c1*t + c2*t   -> (c1+c2)*t
+//   - like factors combine: b^e1 * b^e2   -> b^(e1+e2)
+//   - operands are sorted by expr_compare
+//   - sums inside products are made primitive (coprime integer coefficients,
+//     leading term positive) and their content joins the coefficient:
+//     (2 + 2*x) * y -> 2 * y * (1 + x); likewise (2 + 2*x)^n -> 2^n * (1 + x)^n
+//   - a coefficient times a lone sum is distributed: 2*(1 + x) -> 2 + 2*x
+//   - x^0 -> 1, x^1 -> x, 1^x -> 1, 0^c -> 0 for c > 0, c^n folded for rational
+//     c and integer n, and for integer n: (x^a)^n -> x^(a*n), (x*y)^n -> x^n * y^n
+//   - sin(0), cos(0), exp(0), log(1) fold; exp(log(u)) -> u, log(exp(u)) -> u
+// Two inputs that differ only in the order of operands of sums and products
+// simplify to identical expressions.
+
+typedef struct {
+    ExprIndex* items;
+    size_t n;
+    size_t cap;
+} CcList;
+
+static void cc_list_push(CcList* l, ExprIndex x) {
+    if (l->n == l->cap) {
+        size_t cap = l->cap ? 2 * l->cap : 8;
+        ExprIndex* items = (ExprIndex*)realloc(l->items, cap * sizeof(ExprIndex));
+        if (!items) cc_die("out of memory");
+        l->items = items;
+        l->cap = cap;
+    }
+    l->items[l->n++] = x;
+}
+
+static void cc_list_free(CcList* l) {
+    free(l->items);
+    l->items = NULL;
+    l->n = l->cap = 0;
+}
+
+// Append the operands of i if it is a node of type t, otherwise i itself.
+static void cc_list_flatten(const ExprArena* a, CcList* l, ExprIndex i, ExprType t) {
+    if (a->pool[i].type != t) {
+        cc_list_push(l, i);
+        return;
+    }
+    ExprIndex buf[CC_KIDS_INLINE];
+    uint32_t n;
+    ExprIndex* kids = cc_kids(a, i, &n, buf);
+    for (uint32_t k = 0; k < n; k++) cc_list_push(l, kids[k]);
+    cc_kids_free(kids, buf);
+}
+
+static void* cc_alloc(size_t n, size_t size) {
+    void* p = malloc((n ? n : 1) * size);
+    if (!p) cc_die("out of memory");
+    return p;
+}
+
+// Stable merge sort of ids[0..n) by key[ids[i]] under expr_compare.
+static void cc_sort_ids(const ExprArena* a, size_t* ids, size_t n, const ExprIndex* key) {
+    if (n < 2) return;
+    size_t* tmp = (size_t*)cc_alloc(n, sizeof(size_t));
+    for (size_t width = 1; width < n; width *= 2) {
+        for (size_t lo = 0; lo < n; lo += 2 * width) {
+            size_t mid = lo + width < n ? lo + width : n;
+            size_t hi = lo + 2 * width < n ? lo + 2 * width : n;
+            size_t i = lo, j = mid, k = lo;
+            while (i < mid && j < hi)
+                tmp[k++] = expr_compare(a, key[ids[j]], key[ids[i]]) < 0 ? ids[j++] : ids[i++];
+            while (i < mid) tmp[k++] = ids[i++];
+            while (j < hi) tmp[k++] = ids[j++];
+        }
+        memcpy(ids, tmp, n * sizeof(size_t));
+    }
+    free(tmp);
+}
 
 static ExprIndex cc_simplify(ExprArena* a, ExprIndex i);
+static ExprIndex cc_canon_add(ExprArena* a, const ExprIndex* ops, size_t n_ops);
+static ExprIndex cc_canon_mul(ExprArena* a, const ExprIndex* ops, size_t n_ops);
+static ExprIndex cc_simplify_pow(ExprArena* a, ExprIndex B, ExprIndex X);
 
-static ExprIndex cc_push_num_binop(ExprArena* a, ExprIndex x, ExprIndex y, bool mul) {
-    uint32_t slot = cc_new_num(a);
-    if (mul) mpq_mul(a->nums.pool[slot], *cc_num(a, x), *cc_num(a, y));
-    else mpq_add(a->nums.pool[slot], *cc_num(a, x), *cc_num(a, y));
-    return cc_push_node(a, EXPR_NUMBER, slot);
+// Push c * r for a canonical non-numeric term r.
+static ExprIndex cc_push_term(ExprArena* a, const mpq_t c, ExprIndex r) {
+    if (mpq_cmp_si(c, 1, 1) == 0) return expr_copy(a, r);
+    expr_number_mpq(a, c);
+    if (cc_is(a, r, EXPR_MUL)) {
+        ExprIndex buf[CC_KIDS_INLINE];
+        uint32_t n;
+        ExprIndex* kids = cc_kids(a, r, &n, buf);
+        for (uint32_t k = 0; k < n; k++) expr_copy(a, kids[k]);
+        cc_kids_free(kids, buf);
+        return cc_push_node(a, EXPR_MUL, n + 1);
+    }
+    expr_copy(a, r);
+    return cc_push_node(a, EXPR_MUL, 2);
 }
 
-// Left operand types that get swapped behind a numeric right operand.
-static bool cc_swappable(const ExprArena* a, ExprIndex i) {
-    ExprType t = a->pool[i].type;
-    return t == EXPR_SYMBOL || t == EXPR_FUNC || t == EXPR_MUL || t == EXPR_ADD;
+// Numeric coefficient of a canonical term: its value for a number, the leading
+// number of a product, 1 otherwise.
+static void cc_term_coeff(const ExprArena* a, ExprIndex t, mpq_t c) {
+    if (cc_is(a, t, EXPR_NUMBER)) {
+        mpq_set(c, *cc_num(a, t));
+    } else if (cc_is(a, t, EXPR_MUL) && cc_is(a, expr_child(a, t, 0), EXPR_NUMBER)) {
+        mpq_set(c, *cc_num(a, expr_child(a, t, 0)));
+    } else {
+        mpq_set_ui(c, 1, 1);
+    }
 }
 
-static bool cc_is_binary(const ExprArena* a, ExprIndex i, ExprType t) {
-    return a->pool[i].type == t && a->pool[i].ctx == 2;
+// Push f * t as a canonical term, for a canonical term t and f != 0.
+static ExprIndex cc_push_scaled(ExprArena* a, ExprIndex t, const mpq_t f) {
+    if (cc_is(a, t, EXPR_NUMBER)) {
+        uint32_t slot = cc_new_num(a);
+        mpq_mul(a->nums.pool[slot], *cc_num(a, t), f);
+        return cc_push_node(a, EXPR_NUMBER, slot);
+    }
+    mpq_t c;
+    mpq_init(c);
+    cc_term_coeff(a, t, c);
+    mpq_mul(c, c, f);
+    uint32_t count = 0;
+    if (mpq_cmp_si(c, 1, 1) != 0) {
+        expr_number_mpq(a, c);
+        count++;
+    }
+    if (cc_is(a, t, EXPR_MUL)) {
+        ExprIndex buf[CC_KIDS_INLINE];
+        uint32_t n;
+        ExprIndex* kids = cc_kids(a, t, &n, buf);
+        for (uint32_t k = cc_is(a, kids[0], EXPR_NUMBER) ? 1 : 0; k < n; k++, count++) expr_copy(a, kids[k]);
+        cc_kids_free(kids, buf);
+    } else {
+        expr_copy(a, t);
+        count++;
+    }
+    mpq_clear(c);
+    return count == 1 ? a->used - 1 : cc_push_node(a, EXPR_MUL, count);
 }
 
-// L + R for already simplified L and R.
-static ExprIndex cc_simplify_add2(ExprArena* a, ExprIndex L, ExprIndex R) {
+// Push f * S distributed over the canonical sum S, for f != 0. Scaling every
+// coefficient keeps the terms distinct and in canonical order.
+static ExprIndex cc_push_scaled_sum(ExprArena* a, ExprIndex S, const mpq_t f) {
+    ExprIndex buf[CC_KIDS_INLINE];
+    uint32_t n;
+    ExprIndex* kids = cc_kids(a, S, &n, buf);
+    for (uint32_t k = 0; k < n; k++) cc_push_scaled(a, kids[k], f);
+    cc_kids_free(kids, buf);
+    return cc_push_node(a, EXPR_ADD, n);
+}
+
+// Rational content of a canonical sum: S = content * S' where S' has coprime
+// integer coefficients and a positive coefficient on its last (leading) term.
+static void cc_sum_content(const ExprArena* a, ExprIndex S, mpq_t content) {
+    ExprIndex buf[CC_KIDS_INLINE];
+    uint32_t n;
+    ExprIndex* kids = cc_kids(a, S, &n, buf);
+    mpz_t g, l;
+    mpz_init(g);
+    mpz_init_set_ui(l, 1);
+    mpq_t c;
+    mpq_init(c);
+    for (uint32_t k = 0; k < n; k++) {
+        cc_term_coeff(a, kids[k], c);
+        mpz_gcd(g, g, mpq_numref(c));
+        mpz_lcm(l, l, mpq_denref(c));
+    }
+    mpq_set_num(content, g);
+    mpq_set_den(content, l);
+    mpq_canonicalize(content);
+    cc_term_coeff(a, kids[n - 1], c);
+    if (mpq_sgn(c) < 0) mpq_neg(content, content);
+    mpq_clear(c);
+    mpz_clear(g);
+    mpz_clear(l);
+    cc_kids_free(kids, buf);
+}
+
+// Canonical sum of already simplified operands.
+static ExprIndex cc_canon_add(ExprArena* a, const ExprIndex* ops, size_t n_ops) {
     size_t mark = expr_mark(a);
+    CcList terms = {NULL, 0, 0};
+    for (size_t k = 0; k < n_ops; k++) cc_list_flatten(a, &terms, ops[k], EXPR_ADD);
 
-    // number + number -> number
-    if (cc_is(a, L, EXPR_NUMBER) && cc_is(a, R, EXPR_NUMBER))
-        return cc_push_num_binop(a, L, R, false);
+    // Split every term into numeric coefficient * rest.
+    size_t nt = terms.n, m = 0;
+    ExprIndex* rest = (ExprIndex*)cc_alloc(nt, sizeof(ExprIndex));
+    mpq_t* coeff = (mpq_t*)cc_alloc(nt, sizeof(mpq_t));
+    size_t* ids = (size_t*)cc_alloc(nt, sizeof(size_t));
+    mpq_t constant;
+    mpq_init(constant);
 
-    // 0 + x -> x,  x + 0 -> x
-    if (cc_is_num_si(a, L, 0)) return cc_simplify(a, R);
-    if (cc_is_num_si(a, R, 0)) return cc_simplify(a, L);
+    for (size_t k = 0; k < nt; k++) {
+        ExprIndex t = terms.items[k];
+        if (cc_is(a, t, EXPR_NUMBER)) {
+            mpq_add(constant, constant, *cc_num(a, t));
+            continue;
+        }
+        mpq_init(coeff[m]);
+        mpq_set_ui(coeff[m], 1, 1);
+        rest[m] = t;
+        if (cc_is(a, t, EXPR_MUL)) {
+            ExprIndex buf[CC_KIDS_INLINE];
+            uint32_t n;
+            ExprIndex* kids = cc_kids(a, t, &n, buf);
+            if (n >= 2 && cc_is(a, kids[0], EXPR_NUMBER)) {
+                mpq_set(coeff[m], *cc_num(a, kids[0]));
+                if (n == 2) {
+                    rest[m] = kids[1];
+                } else {
+                    for (uint32_t j = 1; j < n; j++) expr_copy(a, kids[j]);
+                    rest[m] = cc_push_node(a, EXPR_MUL, n - 1);
+                }
+            }
+            cc_kids_free(kids, buf);
+        }
+        ids[m] = m;
+        m++;
+    }
+    cc_list_free(&terms);
+    cc_sort_ids(a, ids, m, rest);
 
-    // x + c -> c + x
-    if (cc_swappable(a, L) && cc_is(a, R, EXPR_NUMBER)) {
-        ExprIndex swapped = cc_push_op2(a, EXPR_ADD, 2, R, L);
-        return expr_keep(a, mark, cc_simplify(a, swapped));
+    // Merge like terms and push the result operands contiguously.
+    CcList items = {NULL, 0, 0};
+    if (mpq_sgn(constant) != 0) cc_list_push(&items, expr_number_mpq(a, constant));
+    mpq_t c;
+    mpq_init(c);
+    for (size_t j = 0; j < m;) {
+        size_t first = ids[j], k = j + 1;
+        mpq_set(c, coeff[first]);
+        while (k < m && expr_equal(a, rest[first], rest[ids[k]])) mpq_add(c, c, coeff[ids[k++]]);
+        if (mpq_sgn(c) != 0) cc_list_push(&items, cc_push_term(a, c, rest[first]));
+        j = k;
     }
 
-    // a*x + b*x -> (a+b)*x
-    if (cc_is_binary(a, L, EXPR_MUL) && cc_is_binary(a, R, EXPR_MUL)) {
-        ExprIndex c = expr_child(a, L, 0), x1 = expr_child(a, L, 1);
-        ExprIndex b = expr_child(a, R, 0), x2 = expr_child(a, R, 1);
-        if (expr_equal(a, x1, x2)) {
-            ExprIndex sum = cc_simplify(a, cc_push_op2(a, EXPR_ADD, 2, c, b));
-            return expr_keep(a, mark, cc_push_op2(a, EXPR_MUL, 2, sum, x1));
+    ExprIndex r;
+    if (items.n == 0) r = cc_push_num_si(a, 0, 1);
+    else if (items.n == 1) r = items.items[0];
+    else r = cc_push_op(a, EXPR_ADD, (uint32_t)items.n, items.items, (uint32_t)items.n);
+
+    cc_list_free(&items);
+    mpq_clear(c);
+    mpq_clear(constant);
+    for (size_t k = 0; k < m; k++) mpq_clear(coeff[k]);
+    free(coeff);
+    free(rest);
+    free(ids);
+    return expr_keep(a, mark, r);
+}
+
+// Canonical product of already simplified operands.
+static ExprIndex cc_canon_mul(ExprArena* a, const ExprIndex* ops, size_t n_ops) {
+    size_t mark = expr_mark(a);
+    CcList fs = {NULL, 0, 0};
+    for (size_t k = 0; k < n_ops; k++) cc_list_flatten(a, &fs, ops[k], EXPR_MUL);
+
+    // Split every factor into base ^ exponent (INVALID_INDEX = implicit 1).
+    size_t nf = fs.n, m = 0;
+    ExprIndex* base = (ExprIndex*)cc_alloc(nf, sizeof(ExprIndex));
+    ExprIndex* ex = (ExprIndex*)cc_alloc(nf, sizeof(ExprIndex));
+    ExprIndex* orig = (ExprIndex*)cc_alloc(nf, sizeof(ExprIndex));
+    size_t* ids = (size_t*)cc_alloc(nf, sizeof(size_t));
+    mpq_t coeff;
+    mpq_init(coeff);
+    mpq_set_ui(coeff, 1, 1);
+
+    for (size_t k = 0; k < nf; k++) {
+        ExprIndex f = fs.items[k];
+        if (cc_is(a, f, EXPR_NUMBER)) {
+            mpq_mul(coeff, coeff, *cc_num(a, f));
+            continue;
+        }
+        if (cc_is(a, f, EXPR_ADD)) {
+            // Make sum factors primitive so the coefficient collects all
+            // numeric content: (2 + 2*x) * y -> 2 * y * (1 + x).
+            mpq_t content;
+            mpq_init(content);
+            cc_sum_content(a, f, content);
+            if (mpq_cmp_si(content, 1, 1) != 0) {
+                mpq_mul(coeff, coeff, content);
+                mpq_inv(content, content);
+                f = cc_push_scaled_sum(a, f, content);
+            }
+            mpq_clear(content);
+        }
+        orig[m] = f;
+        if (cc_is(a, f, EXPR_POW)) {
+            base[m] = expr_child(a, f, 0);
+            ex[m] = f - 1;
+        } else {
+            base[m] = f;
+            ex[m] = INVALID_INDEX;
+        }
+        ids[m] = m;
+        m++;
+    }
+    cc_list_free(&fs);
+
+    // Merge like bases by adding exponents.
+    CcList R = {NULL, 0, 0};
+    bool again = false;
+    if (mpq_sgn(coeff) != 0) {
+        cc_sort_ids(a, ids, m, base);
+        for (size_t j = 0; j < m;) {
+            size_t first = ids[j], k = j + 1;
+            while (k < m && expr_equal(a, base[first], base[ids[k]])) k++;
+            if (k == j + 1) {
+                cc_list_push(&R, orig[first]);
+            } else {
+                CcList exps = {NULL, 0, 0};
+                for (size_t q = j; q < k; q++) {
+                    ExprIndex e = ex[ids[q]];
+                    cc_list_push(&exps, e == INVALID_INDEX ? cc_push_num_si(a, 1, 1) : e);
+                }
+                ExprIndex sum = cc_canon_add(a, exps.items, exps.n);
+                cc_list_free(&exps);
+                ExprIndex p = cc_simplify_pow(a, base[first], sum);
+                if (cc_is(a, p, EXPR_NUMBER)) {
+                    mpq_mul(coeff, coeff, *cc_num(a, p));
+                } else {
+                    if (cc_is(a, p, EXPR_MUL)) again = true; // e.g. (x*y)^1: flatten again
+                    cc_list_push(&R, p);
+                }
+            }
+            j = k;
         }
     }
 
-    return cc_push_op2(a, EXPR_ADD, 2, L, R);
+    ExprIndex r;
+    if (mpq_sgn(coeff) == 0) {
+        r = cc_push_num_si(a, 0, 1);
+    } else if (again) {
+        CcList all = {NULL, 0, 0};
+        cc_list_push(&all, expr_number_mpq(a, coeff));
+        for (size_t k = 0; k < R.n; k++) cc_list_push(&all, R.items[k]);
+        r = cc_canon_mul(a, all.items, all.n);
+        cc_list_free(&all);
+    } else {
+        // Merged powers may have moved, so sort the final factors once more.
+        size_t* rid = (size_t*)cc_alloc(R.n, sizeof(size_t));
+        for (size_t k = 0; k < R.n; k++) rid[k] = k;
+        cc_sort_ids(a, rid, R.n, R.items);
+
+        if (mpq_cmp_si(coeff, 1, 1) != 0 && R.n == 1 && cc_is(a, R.items[0], EXPR_ADD)) {
+            // c * (t1 + t2 + ...) -> c*t1 + c*t2 + ...
+            r = cc_push_scaled_sum(a, R.items[0], coeff);
+        } else {
+            CcList items = {NULL, 0, 0};
+            if (mpq_cmp_si(coeff, 1, 1) != 0 || R.n == 0) cc_list_push(&items, expr_number_mpq(a, coeff));
+            for (size_t k = 0; k < R.n; k++) cc_list_push(&items, R.items[rid[k]]);
+            r = items.n == 1 ? items.items[0]
+                             : cc_push_op(a, EXPR_MUL, (uint32_t)items.n, items.items, (uint32_t)items.n);
+            cc_list_free(&items);
+        }
+        free(rid);
+    }
+
+    cc_list_free(&R);
+    mpq_clear(coeff);
+    free(base);
+    free(ex);
+    free(orig);
+    free(ids);
+    return expr_keep(a, mark, r);
 }
 
-// L * R for already simplified L and R.
-static ExprIndex cc_simplify_mul2(ExprArena* a, ExprIndex L, ExprIndex R) {
+static bool cc_sum_is_primitive(const ExprArena* a, ExprIndex S) {
+    mpq_t content;
+    mpq_init(content);
+    cc_sum_content(a, S, content);
+    bool primitive = mpq_cmp_si(content, 1, 1) == 0;
+    mpq_clear(content);
+    return primitive;
+}
+
+// Canonical B ^ X for already simplified B and X.
+static ExprIndex cc_simplify_pow(ExprArena* a, ExprIndex B, ExprIndex X) {
     size_t mark = expr_mark(a);
+    bool x_int = cc_is(a, X, EXPR_NUMBER) && mpz_cmp_ui(mpq_denref(*cc_num(a, X)), 1) == 0;
+    ExprIndex r;
 
-    // number * number -> number
-    if (cc_is(a, L, EXPR_NUMBER) && cc_is(a, R, EXPR_NUMBER))
-        return cc_push_num_binop(a, L, R, true);
-
-    // 1 * x -> x,  0 * x -> 0
-    if (cc_is_num_si(a, L, 1)) return cc_simplify(a, R);
-    if (cc_is_num_si(a, L, 0)) return cc_push_num_si(a, 0, 1);
-
-    // x * c -> c * x
-    if (cc_swappable(a, L) && cc_is(a, R, EXPR_NUMBER)) {
-        ExprIndex swapped = cc_push_op2(a, EXPR_MUL, 2, R, L);
-        return expr_keep(a, mark, cc_simplify(a, swapped));
+    if (cc_is_num_si(a, X, 0) || cc_is_num_si(a, B, 1)) {
+        r = cc_push_num_si(a, 1, 1);                       // x^0, 1^x
+    } else if (cc_is_num_si(a, X, 1)) {
+        r = B;                                             // x^1
+    } else if (cc_is_num_si(a, B, 0)) {
+        bool positive = cc_is(a, X, EXPR_NUMBER) && mpq_sgn(*cc_num(a, X)) > 0;
+        r = positive ? cc_push_num_si(a, 0, 1)             // 0^c, c > 0
+                     : cc_push_op2(a, EXPR_POW, 0, B, X);  // 0^-1, 0^x stay
+    } else if (cc_is(a, B, EXPR_NUMBER) && x_int && mpz_fits_slong_p(mpq_numref(*cc_num(a, X)))) {
+        // c^n for rational c != 0 and integer n
+        long n = mpz_get_si(mpq_numref(*cc_num(a, X)));
+        unsigned long m = n < 0 ? 0UL - (unsigned long)n : (unsigned long)n;
+        uint32_t slot = cc_new_num(a);
+        mpq_ptr q = a->nums.pool[slot];
+        mpz_pow_ui(mpq_numref(q), mpq_numref(*cc_num(a, B)), m);
+        mpz_pow_ui(mpq_denref(q), mpq_denref(*cc_num(a, B)), m);
+        if (n < 0) mpq_inv(q, q);
+        r = cc_push_node(a, EXPR_NUMBER, slot);
+    } else if (x_int && cc_is(a, B, EXPR_ADD) && !cc_sum_is_primitive(a, B)) {
+        // (c * S)^n -> c^n * S^n for the primitive part S
+        mpq_t content;
+        mpq_init(content);
+        cc_sum_content(a, B, content);
+        ExprIndex parts[2];
+        parts[0] = cc_simplify_pow(a, expr_number_mpq(a, content), X);
+        mpq_inv(content, content);
+        parts[1] = cc_simplify_pow(a, cc_push_scaled_sum(a, B, content), X);
+        mpq_clear(content);
+        r = cc_canon_mul(a, parts, 2);
+    } else if (x_int && cc_is(a, B, EXPR_POW)) {
+        // (x^e)^n -> x^(e*n)
+        ExprIndex prod[2];
+        prod[0] = B - 1;
+        prod[1] = X;
+        ExprIndex e = cc_canon_mul(a, prod, 2);
+        r = cc_simplify_pow(a, expr_child(a, B, 0), e);
+    } else if (x_int && cc_is(a, B, EXPR_MUL)) {
+        // (x*y)^n -> x^n * y^n
+        ExprIndex buf[CC_KIDS_INLINE];
+        uint32_t n;
+        ExprIndex* kids = cc_kids(a, B, &n, buf);
+        CcList ps = {NULL, 0, 0};
+        for (uint32_t k = 0; k < n; k++) cc_list_push(&ps, cc_simplify_pow(a, kids[k], X));
+        cc_kids_free(kids, buf);
+        r = cc_canon_mul(a, ps.items, ps.n);
+        cc_list_free(&ps);
+    } else {
+        r = cc_push_op2(a, EXPR_POW, 0, B, X);
     }
-
-    // c * (d * x) -> (c*d) * x
-    if (cc_is(a, L, EXPR_NUMBER) && cc_is_binary(a, R, EXPR_MUL)) {
-        ExprIndex rl = expr_child(a, R, 0), rr = expr_child(a, R, 1);
-        ExprIndex merged = cc_is(a, rl, EXPR_NUMBER) ? cc_push_num_binop(a, L, rl, true)
-                                                     : cc_push_op2(a, EXPR_MUL, 2, L, rl);
-        ExprIndex prod = cc_push_op2(a, EXPR_MUL, 2, merged, rr);
-        return expr_keep(a, mark, cc_simplify(a, prod));
-    }
-
-    // c * (d + x) -> (c*d) + (c * x)
-    if (cc_is(a, L, EXPR_NUMBER) && cc_is_binary(a, R, EXPR_ADD)) {
-        ExprIndex rl = expr_child(a, R, 0), rr = expr_child(a, R, 1);
-        ExprIndex merged = cc_is(a, rl, EXPR_NUMBER) ? cc_push_num_binop(a, L, rl, true)
-                                                     : cc_push_op2(a, EXPR_MUL, 2, L, rl);
-        ExprIndex rest = cc_push_op2(a, EXPR_MUL, 2, L, rr);
-        ExprIndex sum = cc_push_op2(a, EXPR_ADD, 2, merged, rest);
-        return expr_keep(a, mark, cc_simplify(a, sum));
-    }
-
-    // x * x -> x^2
-    if (expr_equal(a, L, R)) {
-        expr_copy(a, L);
-        cc_push_num_si(a, 2, 1);
-        ExprIndex sq = cc_push_node(a, EXPR_POW, 0);
-        return expr_keep(a, mark, cc_simplify(a, sq));
-    }
-
-    // x^a * x^b -> x^(a+b)
-    if (cc_is(a, L, EXPR_POW) && cc_is(a, R, EXPR_POW)) {
-        ExprIndex base1 = expr_child(a, L, 0), base2 = expr_child(a, R, 0);
-        if (expr_equal(a, base1, base2)) {
-            ExprIndex exp_sum = cc_simplify(a, cc_push_op2(a, EXPR_ADD, 2, L - 1, R - 1));
-            return expr_keep(a, mark, cc_push_op2(a, EXPR_POW, 0, base1, exp_sum));
-        }
-    }
-
-    return cc_push_op2(a, EXPR_MUL, 2, L, R);
+    return expr_keep(a, mark, r);
 }
 
 static ExprIndex cc_simplify(ExprArena* a, ExprIndex i) {
@@ -1268,59 +1702,33 @@ static ExprIndex cc_simplify(ExprArena* a, ExprIndex i) {
             bool is_add = e.type == EXPR_ADD;
             uint32_t n = e.ctx;
             if (n == 0) return cc_push_num_si(a, is_add ? 0 : 1, 1);
-
-            // Fold operands left to right with the binary rules; each partial
-            // result is kept at the mark so the next operand lands next to it.
             ExprIndex buf[CC_KIDS_INLINE];
-            ExprIndex* kids = cc_kids(a, i, &n, buf);
-            ExprIndex acc = cc_simplify(a, kids[0]);
-            for (uint32_t k = 1; k < n; k++) {
-                ExprIndex r = cc_simplify(a, kids[k]);
-                ExprIndex m = is_add ? cc_simplify_add2(a, acc, r) : cc_simplify_mul2(a, acc, r);
-                acc = expr_keep(a, mark, m);
-            }
-            cc_kids_free(kids, buf);
-            return acc;
+            ExprIndex* ops = cc_kids(a, i, &n, buf);
+            for (uint32_t k = 0; k < n; k++) ops[k] = cc_simplify(a, ops[k]);
+            ExprIndex r = is_add ? cc_canon_add(a, ops, n) : cc_canon_mul(a, ops, n);
+            cc_kids_free(ops, buf);
+            return expr_keep(a, mark, r);
         }
 
         case EXPR_POW: {
             ExprIndex B = cc_simplify(a, expr_child(a, i, 0));
             ExprIndex X = cc_simplify(a, i - 1);
-
-            if (cc_is_num_si(a, X, 0)) { // x^0 -> 1
-                expr_reset(a, mark);
-                return cc_push_num_si(a, 1, 1);
-            }
-            if (cc_is_num_si(a, X, 1))   // x^1 -> x
-                return expr_keep(a, mark, cc_simplify(a, B));
-            if (cc_is_num_si(a, B, 0)) { // 0^x -> 0
-                expr_reset(a, mark);
-                return cc_push_num_si(a, 0, 1);
-            }
-            if (cc_is_num_si(a, B, 1)) { // 1^x -> 1
-                expr_reset(a, mark);
-                return cc_push_num_si(a, 1, 1);
-            }
-            // c^n -> number, for rational c and integer n
-            if (cc_is(a, B, EXPR_NUMBER) && cc_is(a, X, EXPR_NUMBER) &&
-                mpz_cmp_ui(mpq_denref(*cc_num(a, X)), 1) == 0 &&
-                mpz_fits_slong_p(mpq_numref(*cc_num(a, X)))) {
-                long n = mpz_get_si(mpq_numref(*cc_num(a, X)));
-                unsigned long m = n < 0 ? 0UL - (unsigned long)n : (unsigned long)n;
-                uint32_t slot = cc_new_num(a);
-                mpq_ptr r = a->nums.pool[slot];
-                mpz_pow_ui(mpq_numref(r), mpq_numref(*cc_num(a, B)), m);
-                mpz_pow_ui(mpq_denref(r), mpq_denref(*cc_num(a, B)), m);
-                if (n < 0) mpq_inv(r, r); // base is nonzero here: 0^x was handled above
-                ExprIndex c = cc_push_node(a, EXPR_NUMBER, slot);
-                return expr_keep(a, mark, c);
-            }
-            return cc_push_node(a, EXPR_POW, 0); // B, X are already on top
+            return expr_keep(a, mark, cc_simplify_pow(a, B, X));
         }
 
-        case EXPR_FUNC:
-            cc_simplify(a, i - 1);
-            return cc_push_node(a, EXPR_FUNC, e.ctx);
+        case EXPR_FUNC: {
+            ExprIndex A = cc_simplify(a, i - 1);
+            FuncType f = (FuncType)e.ctx;
+            bool inner_log = cc_is(a, A, EXPR_FUNC) && a->pool[A].ctx == FUNC_LOG;
+            bool inner_exp = cc_is(a, A, EXPR_FUNC) && a->pool[A].ctx == FUNC_EXP;
+            ExprIndex r;
+            if (f == FUNC_SIN && cc_is_num_si(a, A, 0)) r = cc_push_num_si(a, 0, 1);
+            else if ((f == FUNC_COS || f == FUNC_EXP) && cc_is_num_si(a, A, 0)) r = cc_push_num_si(a, 1, 1);
+            else if (f == FUNC_LOG && cc_is_num_si(a, A, 1)) r = cc_push_num_si(a, 0, 1);
+            else if ((f == FUNC_EXP && inner_log) || (f == FUNC_LOG && inner_exp)) r = A - 1;
+            else r = cc_push_node(a, EXPR_FUNC, e.ctx); // A is on top
+            return expr_keep(a, mark, r);
+        }
 
         case EXPR_DIFF:
         case EXPR_INT: {

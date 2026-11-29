@@ -9,5 +9,5 @@ f'(x) = d/dx(((x ^ 3) + sin(x))) = ((3 * (x ^ 2)) + cos(x))
  Nested expressions
 --------------------------------------------
 h(x) = (sin(x) * exp((x ^ 2)))
-h'(x) = ((cos(x) * exp((x ^ 2))) + (sin(x) * (exp((x ^ 2)) * (2 * x))))
-∫h(x)dx = ∫((sin(x) * exp((x ^ 2))))dx
+h'(x) = ((cos(x) * exp((x ^ 2))) + (2 * x * exp((x ^ 2)) * sin(x)))
+∫h(x)dx = ∫((exp((x ^ 2)) * sin(x)))dx
