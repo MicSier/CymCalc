@@ -107,6 +107,6 @@ int main() {
 
     }
 
-    expr_arena_clear(&a);
+    expr_arena_destroy(&a);
     return 0;
 }

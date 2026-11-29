@@ -28,7 +28,7 @@ Expressions are not trees of pointers. They live on a stack (`ExprArena`) in pos
 
 Constructors push. Leaves push one node, and operators consume what is on top of the stack:
 ```c
-ExprArena a;                    // ~0.5 MB; make it static or heap-allocated if your stack is small
+ExprArena a;                    // grows on demand
 expr_arena_init(&a);
 
 expr_symbol(&a, "x");           // [x]
@@ -51,6 +51,8 @@ expr_copy(&a, f);
 ExprIndex Sf = expr_int(&a, "x");               // unevaluated ∫(f)dx, f itself is untouched
 expr_print(&a, expr_simplify(&a, Sf));          // ((1/4 * (x ^ 4)) + (-1 * cos(x)))
 ```
+The arena grows in fixed-size chunks that never move, so pointers from `expr_at` and `expr_value` stay valid until their node is popped. `expr_arena_clear` pops everything and keeps the memory; `expr_arena_destroy` releases it.
+
 Use marks to throw away work you no longer need:
 ```c
 size_t m = expr_mark(&a);

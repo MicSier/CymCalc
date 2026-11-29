@@ -29,7 +29,7 @@ static void check_clean(ExprArena* a, const char* op, size_t before, ExprIndex r
            op, grew, size, (r == INVALID_INDEX || r == a->used - 1) ? "yes" : "NO");
 }
 
-static ExprArena a;  // ~0.5 MB, keep it off the call stack
+static ExprArena a;
 
 int main() {
 
@@ -329,6 +329,6 @@ int main() {
         expr_arena_clear(&a);
     }
 
-    expr_arena_clear(&a);
+    expr_arena_destroy(&a);
     return 0;
 }

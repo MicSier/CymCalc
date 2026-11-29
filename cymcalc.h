@@ -40,7 +40,7 @@ extern "C" {
 //
 // Nodes are 8 bytes: a type tag and one 32-bit context word. Numbers and
 // symbol names live in side pools (nums, syms) that grow and shrink in
-// lock-step with the node stack.
+// lock-step with the node stack. All three grow on demand.
 
 typedef enum {
     EXPR_NUMBER, // ctx = slot in arena->nums
@@ -68,25 +68,33 @@ typedef struct {
     uint32_t ctx;
 } Expr;
 
-#define MAX_EXPR_COUNT 10000
 #define INVALID_INDEX ((ExprIndex)-1)
 
+// Pools are split into fixed-size chunks that are never moved, so the arena
+// grows on demand while pointers into it (expr_at, expr_value) stay valid.
+#define CYMCALC_CHUNK_BITS 12
+#define CYMCALC_CHUNK_SIZE ((size_t)1 << CYMCALC_CHUNK_BITS)
+
 typedef struct {
-    mpq_t pool[MAX_EXPR_COUNT];
+    mpq_t** chunks;
+    size_t nchunks;
     size_t used;
 } NumArena;
 
 typedef struct {
-    char* pool[MAX_EXPR_COUNT];
+    char*** chunks;
+    size_t nchunks;
     size_t used;
 } SymArena;
 
 typedef struct {
-    Expr pool[MAX_EXPR_COUNT];
+    Expr** chunks;
+    size_t nchunks;
     NumArena nums;
     SymArena syms;
     size_t used;
 } ExprArena;
+
 
 //-----------------------------------------------
 // Constructors (push onto the stack)
@@ -114,8 +122,9 @@ ExprIndex expr_int(ExprArena* arena, const char* var);  // [f] -> ∫(f)dvar
 // Stack management
 //-----------------------------------------------
 
-void expr_arena_init(ExprArena* arena);
-void expr_arena_clear(ExprArena* arena);   // pop everything, release numbers and names
+void expr_arena_init(ExprArena* arena);     // an all-zero ExprArena is also ready to use
+void expr_arena_clear(ExprArena* arena);    // pop everything, keep the memory for reuse
+void expr_arena_destroy(ExprArena* arena);  // pop everything and release all memory
 
 ExprIndex expr_copy(ExprArena* arena, ExprIndex e);  // push a copy of e
 void expr_pop(ExprArena* arena);                      // pop the top node
@@ -131,7 +140,7 @@ ExprIndex expr_keep(ExprArena* arena, size_t mark, ExprIndex e);
 // Inspection
 //-----------------------------------------------
 
-Expr* expr_at(ExprArena* arena, ExprIndex idx);
+Expr* expr_at(ExprArena* arena, ExprIndex idx); // stays valid until the node is popped
 ExprType expr_type(const ExprArena* arena, ExprIndex idx);
 uint32_t expr_arity(const ExprArena* arena, ExprIndex idx);
 ExprIndex expr_start(const ExprArena* arena, ExprIndex idx);           // first node of the slice
@@ -192,49 +201,78 @@ static bool cc_has_sym(ExprType t) {
     return t == EXPR_SYMBOL || t == EXPR_DIFF || t == EXPR_INT;
 }
 
+#define CC_CHUNK_MASK (CYMCALC_CHUNK_SIZE - 1)
+
+static inline Expr* cc_node(const ExprArena* a, size_t i) {
+    return &a->chunks[i >> CYMCALC_CHUNK_BITS][i & CC_CHUNK_MASK];
+}
+
+static inline mpq_ptr cc_numslot(const ExprArena* a, size_t k) {
+    return a->nums.chunks[k >> CYMCALC_CHUNK_BITS][k & CC_CHUNK_MASK];
+}
+
+static inline char** cc_symslot(const ExprArena* a, size_t k) {
+    return &a->syms.chunks[k >> CYMCALC_CHUNK_BITS][k & CC_CHUNK_MASK];
+}
+
+// Make sure the chunk holding element `next` exists. Only the small table of
+// chunk pointers is ever reallocated; chunks themselves never move.
+static void* cc_reserve(void* table, size_t* nchunks, size_t next, size_t ptr_size, size_t chunk_bytes) {
+    if (next > UINT32_MAX) cc_die("arena too large");
+    size_t need = (next >> CYMCALC_CHUNK_BITS) + 1;
+    if (need <= *nchunks) return table;
+    char* t = (char*)realloc(table, need * ptr_size);
+    void* chunk = malloc(chunk_bytes);
+    if (!t || !chunk) cc_die("out of memory");
+    memcpy(t + *nchunks * ptr_size, &chunk, ptr_size);
+    *nchunks = need;
+    return t;
+}
+
 static uint32_t cc_new_num(ExprArena* a) {
-    if (a->nums.used >= MAX_EXPR_COUNT) cc_die("number pool out of memory");
-    mpq_init(a->nums.pool[a->nums.used]);
+    a->nums.chunks = (mpq_t**)cc_reserve(a->nums.chunks, &a->nums.nchunks, a->nums.used,
+                                         sizeof(mpq_t*), CYMCALC_CHUNK_SIZE * sizeof(mpq_t));
+    mpq_init(cc_numslot(a, a->nums.used));
     return (uint32_t)a->nums.used++;
 }
 
 static uint32_t cc_new_sym(ExprArena* a, const char* s) {
-    if (a->syms.used >= MAX_EXPR_COUNT) cc_die("symbol pool out of memory");
+    a->syms.chunks = (char***)cc_reserve(a->syms.chunks, &a->syms.nchunks, a->syms.used,
+                                         sizeof(char**), CYMCALC_CHUNK_SIZE * sizeof(char*));
     size_t n = strlen(s) + 1;
     char* copy = (char*)malloc(n);
     if (!copy) cc_die("out of memory");
     memcpy(copy, s, n);
-    a->syms.pool[a->syms.used] = copy;
+    (*cc_symslot(a, a->syms.used)) = copy;
     return (uint32_t)a->syms.used++;
 }
 
 static ExprIndex cc_push_node(ExprArena* a, ExprType type, uint32_t ctx) {
-    if (a->used >= MAX_EXPR_COUNT) {
-        fprintf(stderr, "ExprArena out of memory!\n");
-        exit(1);
-    }
-    a->pool[a->used].type = type;
-    a->pool[a->used].ctx = ctx;
+    a->chunks = (Expr**)cc_reserve(a->chunks, &a->nchunks, a->used, sizeof(Expr*),
+                                   CYMCALC_CHUNK_SIZE * sizeof(Expr));
+    Expr* e = cc_node(a, a->used);
+    e->type = type;
+    e->ctx = ctx;
     return a->used++;
 }
 
 static ExprIndex cc_push_num_si(ExprArena* a, long n, unsigned long d) {
     uint32_t slot = cc_new_num(a);
-    mpq_set_si(a->nums.pool[slot], n, d);
-    mpq_canonicalize(a->nums.pool[slot]);
+    mpq_set_si(cc_numslot(a, slot), n, d);
+    mpq_canonicalize(cc_numslot(a, slot));
     return cc_push_node(a, EXPR_NUMBER, slot);
 }
 
 static const mpq_t* cc_num(const ExprArena* a, ExprIndex i) {
-    return (const mpq_t*)&a->nums.pool[a->pool[i].ctx];
+    return (const mpq_t*)cc_numslot(a, cc_node(a, i)->ctx);
 }
 
 static const char* cc_sym(const ExprArena* a, ExprIndex i) {
-    return a->syms.pool[a->pool[i].ctx];
+    return (*cc_symslot(a, cc_node(a, i)->ctx));
 }
 
 static bool cc_is(const ExprArena* a, ExprIndex i, ExprType t) {
-    return a->pool[i].type == t;
+    return cc_node(a, i)->type == t;
 }
 
 // Is node i the number n?
@@ -320,20 +358,18 @@ static ExprIndex cc_finish(ExprArena* a, size_t mark, ExprIndex r) {
 //-----------------------------------------------
 
 void expr_arena_init(ExprArena* a) {
-    a->used = 0;
-    a->nums.used = 0;
-    a->syms.used = 0;
+    memset(a, 0, sizeof(*a));
 }
 
 void expr_pop(ExprArena* a) {
     if (a->used == 0) return;
-    const Expr* e = &a->pool[a->used - 1];
+    const Expr* e = cc_node(a, a->used - 1);
     // Side pools grow in lock-step with the node stack, so the top node owns
     // the top slot.
     if (e->type == EXPR_NUMBER) {
-        mpq_clear(a->nums.pool[--a->nums.used]);
+        mpq_clear(cc_numslot(a, --a->nums.used));
     } else if (cc_has_sym(e->type)) {
-        free(a->syms.pool[--a->syms.used]);
+        free((*cc_symslot(a, --a->syms.used)));
     }
     a->used--;
 }
@@ -346,6 +382,17 @@ void expr_arena_clear(ExprArena* a) {
     expr_reset(a, 0);
 }
 
+void expr_arena_destroy(ExprArena* a) {
+    expr_reset(a, 0);
+    for (size_t k = 0; k < a->nchunks; k++) free(a->chunks[k]);
+    for (size_t k = 0; k < a->nums.nchunks; k++) free(a->nums.chunks[k]);
+    for (size_t k = 0; k < a->syms.nchunks; k++) free(a->syms.chunks[k]);
+    free(a->chunks);
+    free(a->nums.chunks);
+    free(a->syms.chunks);
+    memset(a, 0, sizeof(*a));
+}
+
 size_t expr_mark(const ExprArena* a) {
     return a->used;
 }
@@ -354,13 +401,13 @@ ExprIndex expr_copy(ExprArena* a, ExprIndex root) {
     if (root == INVALID_INDEX) return INVALID_INDEX;
     ExprIndex s = expr_start(a, root);
     for (ExprIndex i = s; i <= root; i++) {
-        Expr e = a->pool[i];
+        Expr e = (*cc_node(a, i));
         if (e.type == EXPR_NUMBER) {
             uint32_t slot = cc_new_num(a);
-            mpq_set(a->nums.pool[slot], a->nums.pool[e.ctx]);
+            mpq_set(cc_numslot(a, slot), cc_numslot(a, e.ctx));
             e.ctx = slot;
         } else if (cc_has_sym(e.type)) {
-            e.ctx = cc_new_sym(a, a->syms.pool[e.ctx]);
+            e.ctx = cc_new_sym(a, (*cc_symslot(a, e.ctx)));
         }
         cc_push_node(a, e.type, e.ctx);
     }
@@ -389,27 +436,27 @@ ExprIndex expr_keep(ExprArena* a, size_t mark, ExprIndex root) {
     // compact them by swapping as we go.
     size_t nbase = a->nums.used, sbase = a->syms.used;
     for (size_t i = mark; i < a->used; i++) {
-        if (a->pool[i].type == EXPR_NUMBER) nbase--;
-        else if (cc_has_sym(a->pool[i].type)) sbase--;
+        if (cc_node(a, i)->type == EXPR_NUMBER) nbase--;
+        else if (cc_has_sym(cc_node(a, i)->type)) sbase--;
     }
     size_t dst = mark, nd = nbase, sd = sbase;
     for (ExprIndex i = s; i <= root; i++) {
-        Expr e = a->pool[i];
+        Expr e = (*cc_node(a, i));
         if (e.type == EXPR_NUMBER) {
-            if (e.ctx != nd) mpq_swap(a->nums.pool[nd], a->nums.pool[e.ctx]);
+            if (e.ctx != nd) mpq_swap(cc_numslot(a, nd), cc_numslot(a, e.ctx));
             e.ctx = (uint32_t)nd++;
         } else if (cc_has_sym(e.type)) {
             if (e.ctx != sd) {
-                char* t = a->syms.pool[sd];
-                a->syms.pool[sd] = a->syms.pool[e.ctx];
-                a->syms.pool[e.ctx] = t;
+                char* t = (*cc_symslot(a, sd));
+                (*cc_symslot(a, sd)) = (*cc_symslot(a, e.ctx));
+                (*cc_symslot(a, e.ctx)) = t;
             }
             e.ctx = (uint32_t)sd++;
         }
-        a->pool[dst++] = e;
+        (*cc_node(a, dst++)) = e;
     }
-    while (a->nums.used > nd) mpq_clear(a->nums.pool[--a->nums.used]);
-    while (a->syms.used > sd) free(a->syms.pool[--a->syms.used]);
+    while (a->nums.used > nd) mpq_clear(cc_numslot(a, --a->nums.used));
+    while (a->syms.used > sd) free((*cc_symslot(a, --a->syms.used)));
     a->used = dst;
     return dst - 1;
 }
@@ -423,15 +470,15 @@ Expr* expr_at(ExprArena* a, ExprIndex index) {
         fprintf(stderr, "error out of range expr index %zu\n", index);
         exit(1);
     }
-    return &a->pool[index];
+    return cc_node(a, index);
 }
 
 ExprType expr_type(const ExprArena* a, ExprIndex idx) {
-    return a->pool[idx].type;
+    return cc_node(a, idx)->type;
 }
 
 uint32_t expr_arity(const ExprArena* a, ExprIndex idx) {
-    const Expr* e = &a->pool[idx];
+    const Expr* e = cc_node(a, idx);
     switch (e->type) {
         case EXPR_NUMBER:
         case EXPR_SYMBOL: return 0;
@@ -473,17 +520,17 @@ ExprIndex expr_child(const ExprArena* a, ExprIndex idx, uint32_t k) {
 mpq_t* expr_value(ExprArena* a, ExprIndex idx) {
     Expr* e = expr_at(a, idx);
     if (e->type != EXPR_NUMBER) cc_die("expr_value: not a number");
-    return &a->nums.pool[e->ctx];
+    return (mpq_t*)cc_numslot(a, e->ctx);
 }
 
 const char* expr_name(const ExprArena* a, ExprIndex idx) {
-    if (!cc_has_sym(a->pool[idx].type)) cc_die("expr_name: node has no name");
+    if (!cc_has_sym(cc_node(a, idx)->type)) cc_die("expr_name: node has no name");
     return cc_sym(a, idx);
 }
 
 FuncType expr_ftype(const ExprArena* a, ExprIndex idx) {
-    if (a->pool[idx].type != EXPR_FUNC) cc_die("expr_ftype: not a function");
-    return (FuncType)a->pool[idx].ctx;
+    if (cc_node(a, idx)->type != EXPR_FUNC) cc_die("expr_ftype: not a function");
+    return (FuncType)cc_node(a, idx)->ctx;
 }
 
 int expr_equal(const ExprArena* a, ExprIndex x, ExprIndex y) {
@@ -495,13 +542,13 @@ int expr_equal(const ExprArena* a, ExprIndex x, ExprIndex y) {
     ExprIndex xs = expr_start(a, x), ys = expr_start(a, y);
     if (x - xs != y - ys) return 0;
     for (size_t k = 0; k <= x - xs; k++) {
-        const Expr* p = &a->pool[xs + k];
-        const Expr* q = &a->pool[ys + k];
+        const Expr* p = cc_node(a, xs + k);
+        const Expr* q = cc_node(a, ys + k);
         if (p->type != q->type) return 0;
         if (p->type == EXPR_NUMBER) {
-            if (!mpq_equal(a->nums.pool[p->ctx], a->nums.pool[q->ctx])) return 0;
+            if (!mpq_equal(cc_numslot(a, p->ctx), cc_numslot(a, q->ctx))) return 0;
         } else if (cc_has_sym(p->type)) {
-            if (strcmp(a->syms.pool[p->ctx], a->syms.pool[q->ctx]) != 0) return 0;
+            if (strcmp((*cc_symslot(a, p->ctx)), (*cc_symslot(a, q->ctx))) != 0) return 0;
         } else if (p->ctx != q->ctx) {
             return 0;
         }
@@ -515,17 +562,17 @@ int expr_equal(const ExprArena* a, ExprIndex x, ExprIndex y) {
 
 ExprIndex expr_number(ExprArena* a, const char* num_str) {
     uint32_t slot = cc_new_num(a);
-    if (mpq_set_str(a->nums.pool[slot], num_str, 10) != 0) {
+    if (mpq_set_str(cc_numslot(a, slot), num_str, 10) != 0) {
         fprintf(stderr, "Invalid rational string: %s\n", num_str);
         exit(1);
     }
-    mpq_canonicalize(a->nums.pool[slot]);
+    mpq_canonicalize(cc_numslot(a, slot));
     return cc_push_node(a, EXPR_NUMBER, slot);
 }
 
 ExprIndex expr_number_mpq(ExprArena* a, const mpq_t value) {
     uint32_t slot = cc_new_num(a);
-    mpq_set(a->nums.pool[slot], value);
+    mpq_set(cc_numslot(a, slot), value);
     return cc_push_node(a, EXPR_NUMBER, slot);
 }
 
@@ -635,13 +682,13 @@ static const char* func_type_name(FuncType f) {
 }
 
 static void cc_write(const ExprArena* a, ExprIndex i, CcStr* s) {
-    const Expr* e = &a->pool[i];
+    const Expr* e = cc_node(a, i);
     switch (e->type) {
         case EXPR_NUMBER:
-            cc_str_mpq(s, a->nums.pool[e->ctx]);
+            cc_str_mpq(s, cc_numslot(a, e->ctx));
             break;
         case EXPR_SYMBOL:
-            cc_str_put(s, a->syms.pool[e->ctx]);
+            cc_str_put(s, (*cc_symslot(a, e->ctx)));
             break;
         case EXPR_ADD:
         case EXPR_MUL: {
@@ -680,7 +727,7 @@ static void cc_write(const ExprArena* a, ExprIndex i, CcStr* s) {
             break;
         case EXPR_DIFF:
             cc_str_put(s, "d/d");
-            cc_str_put(s, a->syms.pool[e->ctx]);
+            cc_str_put(s, (*cc_symslot(a, e->ctx)));
             cc_str_put(s, "(");
             cc_write(a, i - 1, s);
             cc_str_put(s, ")");
@@ -689,7 +736,7 @@ static void cc_write(const ExprArena* a, ExprIndex i, CcStr* s) {
             cc_str_put(s, "∫(");
             cc_write(a, i - 1, s);
             cc_str_put(s, ")d");
-            cc_str_put(s, a->syms.pool[e->ctx]);
+            cc_str_put(s, (*cc_symslot(a, e->ctx)));
             break;
         default: {
             char buf[32];
@@ -718,16 +765,16 @@ void expr_print(const ExprArena* a, ExprIndex idx) {
 }
 
 static void cc_label(const ExprArena* a, ExprIndex i, char* buf, size_t n) {
-    const Expr* e = &a->pool[i];
+    const Expr* e = cc_node(a, i);
     switch (e->type) {
-        case EXPR_NUMBER: gmp_snprintf(buf, n, "NUMBER: %Qd", a->nums.pool[e->ctx]); break;
-        case EXPR_SYMBOL: snprintf(buf, n, "SYMBOL: %s", a->syms.pool[e->ctx]); break;
+        case EXPR_NUMBER: gmp_snprintf(buf, n, "NUMBER: %Qd", cc_numslot(a, e->ctx)); break;
+        case EXPR_SYMBOL: snprintf(buf, n, "SYMBOL: %s", (*cc_symslot(a, e->ctx))); break;
         case EXPR_ADD:    snprintf(buf, n, "ADD/%u", e->ctx); break;
         case EXPR_MUL:    snprintf(buf, n, "MUL/%u", e->ctx); break;
         case EXPR_POW:    snprintf(buf, n, "POW"); break;
         case EXPR_FUNC:   snprintf(buf, n, "FUNC: %s", func_type_name((FuncType)e->ctx)); break;
-        case EXPR_DIFF:   snprintf(buf, n, "DIFF w.r.t. %s", a->syms.pool[e->ctx]); break;
-        case EXPR_INT:    snprintf(buf, n, "INTEGRAL w.r.t. %s", a->syms.pool[e->ctx]); break;
+        case EXPR_DIFF:   snprintf(buf, n, "DIFF w.r.t. %s", (*cc_symslot(a, e->ctx))); break;
+        case EXPR_INT:    snprintf(buf, n, "INTEGRAL w.r.t. %s", (*cc_symslot(a, e->ctx))); break;
         default:          snprintf(buf, n, "???"); break;
     }
 }
@@ -771,7 +818,7 @@ ExprIndex expr_substitute(ExprArena* a, ExprIndex root, const char* symbol, cons
     // Leaves map to leaves, so the postfix layout is preserved node for node.
     ExprIndex s = expr_start(a, root);
     for (ExprIndex i = s; i <= root; i++) {
-        ExprType t = a->pool[i].type;
+        ExprType t = cc_node(a, i)->type;
         if (t == EXPR_SYMBOL && strcmp(cc_sym(a, i), symbol) == 0) {
             expr_number(a, value_str);
         } else if ((t == EXPR_DIFF || t == EXPR_INT) && strcmp(cc_sym(a, i), symbol) == 0) {
@@ -780,13 +827,13 @@ ExprIndex expr_substitute(ExprArena* a, ExprIndex root, const char* symbol, cons
             expr_reset(a, mark);
             return INVALID_INDEX;
         } else {
-            Expr e = a->pool[i];
+            Expr e = (*cc_node(a, i));
             if (t == EXPR_NUMBER) {
                 uint32_t slot = cc_new_num(a);
-                mpq_set(a->nums.pool[slot], a->nums.pool[e.ctx]);
+                mpq_set(cc_numslot(a, slot), cc_numslot(a, e.ctx));
                 e.ctx = slot;
             } else if (cc_has_sym(t)) {
-                e.ctx = cc_new_sym(a, a->syms.pool[e.ctx]);
+                e.ctx = cc_new_sym(a, (*cc_symslot(a, e.ctx)));
             }
             cc_push_node(a, e.type, e.ctx);
         }
@@ -806,13 +853,13 @@ double expr_eval_numeric(const ExprArena* a, ExprIndex root) {
     size_t top = 0;
 
     for (ExprIndex i = s; i <= root; i++) {
-        const Expr* e = &a->pool[i];
+        const Expr* e = cc_node(a, i);
         switch (e->type) {
             case EXPR_NUMBER:
-                vals[top++] = mpq_get_d(a->nums.pool[e->ctx]);
+                vals[top++] = mpq_get_d(cc_numslot(a, e->ctx));
                 break;
             case EXPR_SYMBOL:
-                fprintf(stderr, "Cannot evaluate expression with free symbol: %s\n", a->syms.pool[e->ctx]);
+                fprintf(stderr, "Cannot evaluate expression with free symbol: %s\n", (*cc_symslot(a, e->ctx)));
                 exit(1);
             case EXPR_ADD:
             case EXPR_MUL: {
@@ -872,7 +919,7 @@ double expr_eval_numeric(const ExprArena* a, ExprIndex root) {
 
 static ExprIndex cc_diff(ExprArena* a, ExprIndex i, const char* var) {
     size_t mark = expr_mark(a);
-    Expr e = a->pool[i];
+    Expr e = (*cc_node(a, i));
 
     switch (e.type) {
         case EXPR_NUMBER:
@@ -929,7 +976,7 @@ static ExprIndex cc_diff(ExprArena* a, ExprIndex i, const char* var) {
                 mpq_t one;
                 mpq_init(one);
                 mpq_set_ui(one, 1, 1);
-                mpq_sub(a->nums.pool[a->pool[nm1].ctx], a->nums.pool[a->pool[nm1].ctx], one);
+                mpq_sub(cc_numslot(a, cc_node(a, nm1)->ctx), cc_numslot(a, cc_node(a, nm1)->ctx), one);
                 mpq_clear(one);
                 cc_push_node(a, EXPR_POW, 0);
                 return cc_push_node(a, EXPR_MUL, 2);
@@ -1003,7 +1050,7 @@ static ExprIndex cc_int_fail(const ExprArena* a, ExprIndex i) {
 
 static ExprIndex cc_int(ExprArena* a, ExprIndex i, const char* var) {
     size_t mark = expr_mark(a);
-    Expr e = a->pool[i];
+    Expr e = (*cc_node(a, i));
 
     switch (e.type) {
         case EXPR_NUMBER:
@@ -1086,7 +1133,7 @@ static ExprIndex cc_int(ExprArena* a, ExprIndex i, const char* var) {
                 }
                 // ∫x^n dx = 1/(n+1) * x^(n+1)
                 ExprIndex coeff = expr_number_mpq(a, np1);
-                mpq_inv(a->nums.pool[a->pool[coeff].ctx], np1);
+                mpq_inv(cc_numslot(a, cc_node(a, coeff)->ctx), np1);
                 expr_copy(a, base);
                 expr_number_mpq(a, np1);
                 mpq_clear(np1);
@@ -1203,7 +1250,7 @@ static int cc_kind_rank(ExprType t) {
 
 int expr_compare(const ExprArena* a, ExprIndex u, ExprIndex v) {
     if (u == v) return 0;
-    ExprType tu = a->pool[u].type, tv = a->pool[v].type;
+    ExprType tu = cc_node(a, u)->type, tv = cc_node(a, v)->type;
 
     if (tu == EXPR_NUMBER && tv == EXPR_NUMBER) return cc_sign(mpq_cmp(*cc_num(a, u), *cc_num(a, v)));
     if (tu == EXPR_NUMBER) return -1;
@@ -1229,8 +1276,8 @@ int expr_compare(const ExprArena* a, ExprIndex u, ExprIndex v) {
                 return c ? c : expr_compare(a, u - 1, v - 1);
             }
             case EXPR_FUNC: {
-                int c = strcmp(func_type_name((FuncType)a->pool[u].ctx),
-                               func_type_name((FuncType)a->pool[v].ctx));
+                int c = strcmp(func_type_name((FuncType)cc_node(a, u)->ctx),
+                               func_type_name((FuncType)cc_node(a, v)->ctx));
                 return c ? cc_sign(c) : expr_compare(a, u - 1, v - 1);
             }
             case EXPR_DIFF:
@@ -1296,7 +1343,7 @@ static void cc_list_free(CcList* l) {
 
 // Append the operands of i if it is a node of type t, otherwise i itself.
 static void cc_list_flatten(const ExprArena* a, CcList* l, ExprIndex i, ExprType t) {
-    if (a->pool[i].type != t) {
+    if (cc_node(a, i)->type != t) {
         cc_list_push(l, i);
         return;
     }
@@ -1369,7 +1416,7 @@ static void cc_term_coeff(const ExprArena* a, ExprIndex t, mpq_t c) {
 static ExprIndex cc_push_scaled(ExprArena* a, ExprIndex t, const mpq_t f) {
     if (cc_is(a, t, EXPR_NUMBER)) {
         uint32_t slot = cc_new_num(a);
-        mpq_mul(a->nums.pool[slot], *cc_num(a, t), f);
+        mpq_mul(cc_numslot(a, slot), *cc_num(a, t), f);
         return cc_push_node(a, EXPR_NUMBER, slot);
     }
     mpq_t c;
@@ -1649,7 +1696,7 @@ static ExprIndex cc_simplify_pow(ExprArena* a, ExprIndex B, ExprIndex X) {
         long n = mpz_get_si(mpq_numref(*cc_num(a, X)));
         unsigned long m = n < 0 ? 0UL - (unsigned long)n : (unsigned long)n;
         uint32_t slot = cc_new_num(a);
-        mpq_ptr q = a->nums.pool[slot];
+        mpq_ptr q = cc_numslot(a, slot);
         mpz_pow_ui(mpq_numref(q), mpq_numref(*cc_num(a, B)), m);
         mpz_pow_ui(mpq_denref(q), mpq_denref(*cc_num(a, B)), m);
         if (n < 0) mpq_inv(q, q);
@@ -1690,7 +1737,7 @@ static ExprIndex cc_simplify_pow(ExprArena* a, ExprIndex B, ExprIndex X) {
 
 static ExprIndex cc_simplify(ExprArena* a, ExprIndex i) {
     size_t mark = expr_mark(a);
-    Expr e = a->pool[i];
+    Expr e = (*cc_node(a, i));
 
     switch (e.type) {
         case EXPR_NUMBER:
@@ -1719,8 +1766,8 @@ static ExprIndex cc_simplify(ExprArena* a, ExprIndex i) {
         case EXPR_FUNC: {
             ExprIndex A = cc_simplify(a, i - 1);
             FuncType f = (FuncType)e.ctx;
-            bool inner_log = cc_is(a, A, EXPR_FUNC) && a->pool[A].ctx == FUNC_LOG;
-            bool inner_exp = cc_is(a, A, EXPR_FUNC) && a->pool[A].ctx == FUNC_EXP;
+            bool inner_log = cc_is(a, A, EXPR_FUNC) && cc_node(a, A)->ctx == FUNC_LOG;
+            bool inner_exp = cc_is(a, A, EXPR_FUNC) && cc_node(a, A)->ctx == FUNC_EXP;
             ExprIndex r;
             if (f == FUNC_SIN && cc_is_num_si(a, A, 0)) r = cc_push_num_si(a, 0, 1);
             else if ((f == FUNC_COS || f == FUNC_EXP) && cc_is_num_si(a, A, 0)) r = cc_push_num_si(a, 1, 1);
@@ -1733,7 +1780,7 @@ static ExprIndex cc_simplify(ExprArena* a, ExprIndex i) {
         case EXPR_DIFF:
         case EXPR_INT: {
             // Evaluate the operator if we can, otherwise keep it symbolic.
-            const char* var = a->syms.pool[e.ctx];
+            const char* var = (*cc_symslot(a, e.ctx));
             ExprIndex inner = cc_simplify(a, i - 1);
             size_t inner_mark = expr_mark(a);
             ExprIndex done = e.type == EXPR_DIFF ? cc_diff(a, inner, var) : cc_int(a, inner, var);
