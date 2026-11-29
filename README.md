@@ -28,7 +28,7 @@ Expressions are not trees of pointers. They live on a stack (`ExprArena`) in pos
 
 Constructors push. Leaves push one node, and operators consume what is on top of the stack:
 ```c
-ExprArena a;                    // ~0.5 MB; make it static or heap-allocated if your stack is small
+ExprArena a;                    // grows on demand
 expr_arena_init(&a);
 
 expr_symbol(&a, "x");           // [x]
@@ -51,6 +51,8 @@ expr_copy(&a, f);
 ExprIndex Sf = expr_int(&a, "x");               // unevaluated ∫(f)dx, f itself is untouched
 expr_print(&a, expr_simplify(&a, Sf));          // ((1/4 * (x ^ 4)) + (-1 * cos(x)))
 ```
+The arena grows in fixed-size chunks that never move, so pointers from `expr_at` and `expr_value` stay valid until their node is popped. `expr_arena_clear` pops everything and keeps the memory; `expr_arena_destroy` releases it.
+
 Use marks to throw away work you no longer need:
 ```c
 size_t m = expr_mark(&a);
@@ -70,4 +72,41 @@ x * x^-1           -> 1
 ```
 Products of sums are not expanded.
 
-Available operations: `expr_simplify`, `expr_compare` (the canonical order), `expr_differentiate`, `expr_integrate`, `expr_substitute`, `expr_eval_numeric`, `expr_equal`, `expr_print`, `expr_to_string`, `expr_print_tree` and `expr_print_stack`. `expr_differentiate` and `expr_integrate` return `INVALID_INDEX` and leave the stack unchanged when no rule applies. See `examples/` for more.
+`expr_expand` simplifies and then multiplies out products and integer powers of sums, giving a polynomial normal form:
+```
+(x + y)^2                    -> ((x ^ 2) + (2 * x * y) + (y ^ 2))
+(x + y)^2 - x^2 - 2xy - y^2  -> 0
+```
+
+# Vectors and matrices
+A matrix is one more node on the stack, consuming its entries row by row. Vectors are `n x 1` matrices:
+```c
+expr_symbol(&a, "a"); expr_symbol(&a, "b");
+expr_symbol(&a, "c"); expr_symbol(&a, "d");
+ExprIndex M = expr_matrix(&a, 2, 2);            // [a, b; c, d]
+expr_symbol(&a, "x"); expr_symbol(&a, "y");
+ExprIndex v = expr_vector(&a, 2);               // [x; y]
+
+expr_copy(&a, M); expr_copy(&a, v);
+expr_simplify(&a, expr_mul(&a, 2));             // [((a * x) + (b * y)); ((c * x) + (d * y))]
+```
+Sums, products, scalar multiples and integer powers (including `M^-1` and `M^0`) are built with `expr_add`, `expr_mul` and `expr_pow` and evaluated by `expr_simplify`. Scalars commute, matrix factors keep their order, and shape mismatches stop with an error naming both shapes. Derivatives and integrals of matrices are taken entry by entry.
+
+| | |
+|---|---|
+| `expr_transpose`, `expr_trace` | |
+| `expr_det` | expanded polynomial in the entries; division-free Laplace expansion with cached minors |
+| `expr_inverse` | adjugate / determinant; `INVALID_INDEX` when the determinant is 0 |
+| `expr_charpoly(m, "t")` | `det(t*I - m)`, expanded |
+| `expr_dot`, `expr_cross` | |
+| `expr_jacobian`, `expr_gradient`, `expr_hessian` | with respect to a symbol or a vector of symbols |
+| `expr_identity`, `expr_mat_entry`, `expr_eval_numeric_matrix` | |
+
+```
+inverse([2, 1, 0; 1, 3, 1; 0, 1, 4])  -> [11/18, -2/9, 1/18; -2/9, 4/9, -1/9; 1/18, -1/9, 5/18]
+charpoly([eps, g*k; g*k, -eps], E)   -> ((E ^ 2) + (-1 * (eps ^ 2)) + (-1 * (g ^ 2) * (k ^ 2)))
+hessian(x^2 y + sin(y), [x; y])       -> [(2 * y), (2 * x); (2 * x), (-1 * sin(y))]
+```
+Entries of a symbolic inverse are not reduced to a common denominator, so `M * inverse(M)` only becomes the identity once numbers are substituted. See `examples/linear_algebra.c`.
+
+Other operations: `expr_simplify`, `expr_expand`, `expr_compare` (the canonical order), `expr_differentiate`, `expr_integrate`, `expr_substitute`, `expr_eval_numeric`, `expr_equal`, `expr_print`, `expr_to_string`, `expr_print_tree` and `expr_print_stack`. `expr_differentiate` and `expr_integrate` return `INVALID_INDEX` and leave the stack unchanged when no rule applies. See `examples/` for more.

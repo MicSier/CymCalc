@@ -29,7 +29,7 @@ static void check_clean(ExprArena* a, const char* op, size_t before, ExprIndex r
            op, grew, size, (r == INVALID_INDEX || r == a->used - 1) ? "yes" : "NO");
 }
 
-static ExprArena a;  // ~0.5 MB, keep it off the call stack
+static ExprArena a;
 
 int main() {
 
@@ -201,14 +201,25 @@ int main() {
         ExprIndex l = expr_int(&a, "x");
         show(&a, "∫log(x) dx", expr_simplify(&a, l));
 
-        // a failed operation leaves the stack untouched
+        // general power rule
         expr_symbol(&a, "x");
         expr_symbol(&a, "x");
         ExprIndex xx = expr_pow(&a);
+        show(&a, "d/dx x^x", expr_simplify(&a, expr_differentiate(&a, xx, "x")));
+        expr_symbol(&a, "y");
+        expr_number(&a, "3");
+        expr_pow(&a);
+        show(&a, "d/dx y^3", expr_simplify(&a, expr_diff(&a, "x")));
+
+        // a failed operation leaves the stack untouched
+        expr_symbol(&a, "x");
+        expr_symbol(&a, "x");
+        expr_func(&a, FUNC_SIN);
+        ExprIndex xs = expr_mul(&a, 2);
         before = a.used;
-        ExprIndex bad = expr_differentiate(&a, xx, "x");
-        printf("d/dx x^x: %s\n", bad == INVALID_INDEX ? "not supported" : "supported");
-        check_clean(&a, "failed differentiate", before, bad);
+        ExprIndex bad = expr_integrate(&a, xs, "x");
+        printf("∫ x*sin(x) dx: %s\n", bad == INVALID_INDEX ? "not supported" : "supported");
+        check_clean(&a, "failed integrate", before, bad);
         expr_arena_clear(&a);
     }
 
@@ -329,6 +340,59 @@ int main() {
         expr_arena_clear(&a);
     }
 
-    expr_arena_clear(&a);
+    printf("----------------------------------------------------\n");
+    printf(" Example: Expansion\n");
+    printf("----------------------------------------------------\n");
+    {
+        expr_symbol(&a, "x");
+        expr_symbol(&a, "y");
+        expr_add(&a, 2);
+        expr_number(&a, "2");
+        ExprIndex sq = expr_pow(&a);
+        show(&a, "simplify((x + y)^2)", expr_simplify(&a, sq));
+        show(&a, "expand((x + y)^2)", expr_expand(&a, sq));
+
+        // (x + y)^2 - x^2 - 2*x*y - y^2
+        expr_copy(&a, sq);
+        expr_symbol(&a, "x");
+        expr_number(&a, "2");
+        expr_pow(&a);
+        expr_neg(&a);
+        expr_number(&a, "-2");
+        expr_symbol(&a, "x");
+        expr_symbol(&a, "y");
+        expr_mul(&a, 3);
+        expr_symbol(&a, "y");
+        expr_number(&a, "2");
+        expr_pow(&a);
+        expr_neg(&a);
+        show(&a, "expand((x+y)^2 - x^2 - 2xy - y^2)", expr_expand(&a, expr_add(&a, 4)));
+
+        expr_symbol(&a, "a");
+        expr_symbol(&a, "b");
+        expr_sub(&a);
+        expr_symbol(&a, "a");
+        expr_symbol(&a, "b");
+        expr_add(&a, 2);
+        show(&a, "expand((a - b) * (a + b))", expr_expand(&a, expr_mul(&a, 2)));
+
+        expr_number(&a, "1");
+        expr_symbol(&a, "x");
+        expr_add(&a, 2);
+        expr_number(&a, "-2");
+        show(&a, "expand((1 + x)^-2)", expr_expand(&a, expr_pow(&a)));
+
+        expr_symbol(&a, "x");
+        expr_number(&a, "1");
+        expr_add(&a, 2);
+        expr_func(&a, FUNC_SIN);
+        expr_number(&a, "2");
+        expr_symbol(&a, "y");
+        expr_add(&a, 2);
+        show(&a, "expand(sin(x + 1) * (2 + y))", expr_expand(&a, expr_mul(&a, 2)));
+        expr_arena_clear(&a);
+    }
+
+    expr_arena_destroy(&a);
     return 0;
 }

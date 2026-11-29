@@ -40,7 +40,7 @@ extern "C" {
 //
 // Nodes are 8 bytes: a type tag and one 32-bit context word. Numbers and
 // symbol names live in side pools (nums, syms) that grow and shrink in
-// lock-step with the node stack.
+// lock-step with the node stack. All three grow on demand.
 
 typedef enum {
     EXPR_NUMBER, // ctx = slot in arena->nums
@@ -50,7 +50,8 @@ typedef enum {
     EXPR_POW,    // 2 operands: base, exponent
     EXPR_FUNC,   // ctx = FuncType, 1 operand
     EXPR_DIFF,   // ctx = slot in arena->syms (variable), 1 operand
-    EXPR_INT     // ctx = slot in arena->syms (variable), 1 operand
+    EXPR_INT,    // ctx = slot in arena->syms (variable), 1 operand
+    EXPR_MATRIX  // ctx = rows << 16 | cols, rows*cols operands in row-major order
 } ExprType;
 
 // Supported functions
@@ -68,25 +69,33 @@ typedef struct {
     uint32_t ctx;
 } Expr;
 
-#define MAX_EXPR_COUNT 10000
 #define INVALID_INDEX ((ExprIndex)-1)
 
+// Pools are split into fixed-size chunks that are never moved, so the arena
+// grows on demand while pointers into it (expr_at, expr_value) stay valid.
+#define CYMCALC_CHUNK_BITS 12
+#define CYMCALC_CHUNK_SIZE ((size_t)1 << CYMCALC_CHUNK_BITS)
+
 typedef struct {
-    mpq_t pool[MAX_EXPR_COUNT];
+    mpq_t** chunks;
+    size_t nchunks;
     size_t used;
 } NumArena;
 
 typedef struct {
-    char* pool[MAX_EXPR_COUNT];
+    char*** chunks;
+    size_t nchunks;
     size_t used;
 } SymArena;
 
 typedef struct {
-    Expr pool[MAX_EXPR_COUNT];
+    Expr** chunks;
+    size_t nchunks;
     NumArena nums;
     SymArena syms;
     size_t used;
 } ExprArena;
+
 
 //-----------------------------------------------
 // Constructors (push onto the stack)
@@ -111,11 +120,46 @@ ExprIndex expr_diff(ExprArena* arena, const char* var); // [f] -> d/dvar(f)
 ExprIndex expr_int(ExprArena* arena, const char* var);  // [f] -> ∫(f)dvar
 
 //-----------------------------------------------
+// Vectors and matrices
+//-----------------------------------------------
+// A matrix is a node consuming rows*cols scalar entries, row-major:
+//     expr_symbol(a, "a"); expr_symbol(a, "b");
+//     expr_symbol(a, "c"); expr_symbol(a, "d");
+//     ExprIndex M = expr_matrix(a, 2, 2);            // [a, b; c, d]
+// Vectors are n x 1 (or 1 x n) matrices. Matrix sums, products, scalar
+// multiples and integer powers are built with expr_add / expr_mul / expr_pow
+// and evaluated by expr_simplify, which keeps matrix factors in their order.
+// The operations below accept any matrix-valued expression.
+
+ExprIndex expr_matrix(ExprArena* arena, uint32_t rows, uint32_t cols); // rows, cols in 1..65535
+ExprIndex expr_vector(ExprArena* arena, uint32_t n);                   // n x 1 column vector
+ExprIndex expr_identity(ExprArena* arena, uint32_t n);                 // pushes the n x n identity
+
+bool expr_is_matrix(const ExprArena* arena, ExprIndex e);              // explicit MATRIX node
+uint32_t expr_mat_rows(const ExprArena* arena, ExprIndex m);
+uint32_t expr_mat_cols(const ExprArena* arena, ExprIndex m);
+ExprIndex expr_mat_entry(const ExprArena* arena, ExprIndex m, uint32_t i, uint32_t j); // 0-based
+
+ExprIndex expr_transpose(ExprArena* arena, ExprIndex m);
+ExprIndex expr_trace(ExprArena* arena, ExprIndex m);
+ExprIndex expr_det(ExprArena* arena, ExprIndex m);          // expanded polynomial in the entries
+ExprIndex expr_inverse(ExprArena* arena, ExprIndex m);      // INVALID_INDEX if the determinant is 0
+ExprIndex expr_charpoly(ExprArena* arena, ExprIndex m, const char* var); // det(var*I - m), expanded
+ExprIndex expr_dot(ExprArena* arena, ExprIndex u, ExprIndex v);
+ExprIndex expr_cross(ExprArena* arena, ExprIndex u, ExprIndex v);       // 3-vectors
+// vars: a symbol or a vector of symbols
+ExprIndex expr_jacobian(ExprArena* arena, ExprIndex f, ExprIndex vars); // m x n, f scalar or m-vector
+ExprIndex expr_gradient(ExprArena* arena, ExprIndex f, ExprIndex vars); // n x 1, f scalar
+ExprIndex expr_hessian(ExprArena* arena, ExprIndex f, ExprIndex vars);  // n x n, f scalar
+void expr_eval_numeric_matrix(const ExprArena* arena, ExprIndex m, double* out); // row-major
+
+//-----------------------------------------------
 // Stack management
 //-----------------------------------------------
 
-void expr_arena_init(ExprArena* arena);
-void expr_arena_clear(ExprArena* arena);   // pop everything, release numbers and names
+void expr_arena_init(ExprArena* arena);     // an all-zero ExprArena is also ready to use
+void expr_arena_clear(ExprArena* arena);    // pop everything, keep the memory for reuse
+void expr_arena_destroy(ExprArena* arena);  // pop everything and release all memory
 
 ExprIndex expr_copy(ExprArena* arena, ExprIndex e);  // push a copy of e
 void expr_pop(ExprArena* arena);                      // pop the top node
@@ -131,7 +175,7 @@ ExprIndex expr_keep(ExprArena* arena, size_t mark, ExprIndex e);
 // Inspection
 //-----------------------------------------------
 
-Expr* expr_at(ExprArena* arena, ExprIndex idx);
+Expr* expr_at(ExprArena* arena, ExprIndex idx); // stays valid until the node is popped
 ExprType expr_type(const ExprArena* arena, ExprIndex idx);
 uint32_t expr_arity(const ExprArena* arena, ExprIndex idx);
 ExprIndex expr_start(const ExprArena* arena, ExprIndex idx);           // first node of the slice
@@ -150,6 +194,8 @@ int expr_compare(const ExprArena* arena, ExprIndex a_idx, ExprIndex b_idx);
 //-----------------------------------------------
 
 ExprIndex expr_simplify(ExprArena* arena, ExprIndex e);
+// Simplify, then multiply out products and integer powers of sums.
+ExprIndex expr_expand(ExprArena* arena, ExprIndex e);
 // Return INVALID_INDEX (and leave the stack unchanged) when no rule applies.
 ExprIndex expr_differentiate(ExprArena* arena, ExprIndex e, const char* var);
 ExprIndex expr_integrate(ExprArena* arena, ExprIndex e, const char* var);
@@ -192,49 +238,78 @@ static bool cc_has_sym(ExprType t) {
     return t == EXPR_SYMBOL || t == EXPR_DIFF || t == EXPR_INT;
 }
 
+#define CC_CHUNK_MASK (CYMCALC_CHUNK_SIZE - 1)
+
+static inline Expr* cc_node(const ExprArena* a, size_t i) {
+    return &a->chunks[i >> CYMCALC_CHUNK_BITS][i & CC_CHUNK_MASK];
+}
+
+static inline mpq_ptr cc_numslot(const ExprArena* a, size_t k) {
+    return a->nums.chunks[k >> CYMCALC_CHUNK_BITS][k & CC_CHUNK_MASK];
+}
+
+static inline char** cc_symslot(const ExprArena* a, size_t k) {
+    return &a->syms.chunks[k >> CYMCALC_CHUNK_BITS][k & CC_CHUNK_MASK];
+}
+
+// Make sure the chunk holding element `next` exists. Only the small table of
+// chunk pointers is ever reallocated; chunks themselves never move.
+static void* cc_reserve(void* table, size_t* nchunks, size_t next, size_t ptr_size, size_t chunk_bytes) {
+    if (next > UINT32_MAX) cc_die("arena too large");
+    size_t need = (next >> CYMCALC_CHUNK_BITS) + 1;
+    if (need <= *nchunks) return table;
+    char* t = (char*)realloc(table, need * ptr_size);
+    void* chunk = malloc(chunk_bytes);
+    if (!t || !chunk) cc_die("out of memory");
+    memcpy(t + *nchunks * ptr_size, &chunk, ptr_size);
+    *nchunks = need;
+    return t;
+}
+
 static uint32_t cc_new_num(ExprArena* a) {
-    if (a->nums.used >= MAX_EXPR_COUNT) cc_die("number pool out of memory");
-    mpq_init(a->nums.pool[a->nums.used]);
+    a->nums.chunks = (mpq_t**)cc_reserve(a->nums.chunks, &a->nums.nchunks, a->nums.used,
+                                         sizeof(mpq_t*), CYMCALC_CHUNK_SIZE * sizeof(mpq_t));
+    mpq_init(cc_numslot(a, a->nums.used));
     return (uint32_t)a->nums.used++;
 }
 
 static uint32_t cc_new_sym(ExprArena* a, const char* s) {
-    if (a->syms.used >= MAX_EXPR_COUNT) cc_die("symbol pool out of memory");
+    a->syms.chunks = (char***)cc_reserve(a->syms.chunks, &a->syms.nchunks, a->syms.used,
+                                         sizeof(char**), CYMCALC_CHUNK_SIZE * sizeof(char*));
     size_t n = strlen(s) + 1;
     char* copy = (char*)malloc(n);
     if (!copy) cc_die("out of memory");
     memcpy(copy, s, n);
-    a->syms.pool[a->syms.used] = copy;
+    (*cc_symslot(a, a->syms.used)) = copy;
     return (uint32_t)a->syms.used++;
 }
 
 static ExprIndex cc_push_node(ExprArena* a, ExprType type, uint32_t ctx) {
-    if (a->used >= MAX_EXPR_COUNT) {
-        fprintf(stderr, "ExprArena out of memory!\n");
-        exit(1);
-    }
-    a->pool[a->used].type = type;
-    a->pool[a->used].ctx = ctx;
+    a->chunks = (Expr**)cc_reserve(a->chunks, &a->nchunks, a->used, sizeof(Expr*),
+                                   CYMCALC_CHUNK_SIZE * sizeof(Expr));
+    Expr* e = cc_node(a, a->used);
+    e->type = type;
+    e->ctx = ctx;
     return a->used++;
 }
 
 static ExprIndex cc_push_num_si(ExprArena* a, long n, unsigned long d) {
     uint32_t slot = cc_new_num(a);
-    mpq_set_si(a->nums.pool[slot], n, d);
-    mpq_canonicalize(a->nums.pool[slot]);
+    mpq_set_si(cc_numslot(a, slot), n, d);
+    mpq_canonicalize(cc_numslot(a, slot));
     return cc_push_node(a, EXPR_NUMBER, slot);
 }
 
 static const mpq_t* cc_num(const ExprArena* a, ExprIndex i) {
-    return (const mpq_t*)&a->nums.pool[a->pool[i].ctx];
+    return (const mpq_t*)cc_numslot(a, cc_node(a, i)->ctx);
 }
 
 static const char* cc_sym(const ExprArena* a, ExprIndex i) {
-    return a->syms.pool[a->pool[i].ctx];
+    return (*cc_symslot(a, cc_node(a, i)->ctx));
 }
 
 static bool cc_is(const ExprArena* a, ExprIndex i, ExprType t) {
-    return a->pool[i].type == t;
+    return cc_node(a, i)->type == t;
 }
 
 // Is node i the number n?
@@ -244,6 +319,13 @@ static bool cc_is_num_si(const ExprArena* a, ExprIndex i, long n) {
 
 static bool cc_is_var(const ExprArena* a, ExprIndex i, const char* var) {
     return cc_is(a, i, EXPR_SYMBOL) && strcmp(cc_sym(a, i), var) == 0;
+}
+
+// Does the slice of i contain a node of type t (named `name`, if given)?
+static bool cc_contains(const ExprArena* a, ExprIndex i, ExprType t, const char* name) {
+    for (ExprIndex k = expr_start(a, i); k <= i; k++)
+        if (cc_is(a, k, t) && (!name || strcmp(cc_sym(a, k), name) == 0)) return true;
+    return false;
 }
 
 // Operand roots of node i, in order. Uses `buf` when it fits, else the heap;
@@ -267,6 +349,34 @@ static ExprIndex* cc_kids(const ExprArena* a, ExprIndex i, uint32_t* n_out, Expr
 
 static void cc_kids_free(ExprIndex* kids, ExprIndex* buf) {
     if (kids != buf) free(kids);
+}
+
+static void* cc_alloc(size_t n, size_t size) {
+    void* p = malloc((n ? n : 1) * size);
+    if (!p) cc_die("out of memory");
+    return p;
+}
+
+#define CC_MAT_CTX(r, c) (((uint32_t)(r) << 16) | (uint32_t)(c))
+
+static uint32_t cc_rows(const ExprArena* a, ExprIndex m) {
+    return cc_node(a, m)->ctx >> 16;
+}
+
+static uint32_t cc_cols(const ExprArena* a, ExprIndex m) {
+    return cc_node(a, m)->ctx & 0xFFFFu;
+}
+
+// Entries of a MATRIX node in row-major order; release with free().
+static ExprIndex* cc_entries(const ExprArena* a, ExprIndex m) {
+    uint32_t n = expr_arity(a, m);
+    ExprIndex* e = (ExprIndex*)cc_alloc(n, sizeof(ExprIndex));
+    ExprIndex c = m - 1;
+    for (uint32_t k = n; k-- > 0;) {
+        e[k] = c;
+        if (k > 0) c = expr_start(a, c) - 1;
+    }
+    return e;
 }
 
 // Dies unless `n` complete expressions sit on top of the stack.
@@ -320,20 +430,18 @@ static ExprIndex cc_finish(ExprArena* a, size_t mark, ExprIndex r) {
 //-----------------------------------------------
 
 void expr_arena_init(ExprArena* a) {
-    a->used = 0;
-    a->nums.used = 0;
-    a->syms.used = 0;
+    memset(a, 0, sizeof(*a));
 }
 
 void expr_pop(ExprArena* a) {
     if (a->used == 0) return;
-    const Expr* e = &a->pool[a->used - 1];
+    const Expr* e = cc_node(a, a->used - 1);
     // Side pools grow in lock-step with the node stack, so the top node owns
     // the top slot.
     if (e->type == EXPR_NUMBER) {
-        mpq_clear(a->nums.pool[--a->nums.used]);
+        mpq_clear(cc_numslot(a, --a->nums.used));
     } else if (cc_has_sym(e->type)) {
-        free(a->syms.pool[--a->syms.used]);
+        free((*cc_symslot(a, --a->syms.used)));
     }
     a->used--;
 }
@@ -346,6 +454,17 @@ void expr_arena_clear(ExprArena* a) {
     expr_reset(a, 0);
 }
 
+void expr_arena_destroy(ExprArena* a) {
+    expr_reset(a, 0);
+    for (size_t k = 0; k < a->nchunks; k++) free(a->chunks[k]);
+    for (size_t k = 0; k < a->nums.nchunks; k++) free(a->nums.chunks[k]);
+    for (size_t k = 0; k < a->syms.nchunks; k++) free(a->syms.chunks[k]);
+    free(a->chunks);
+    free(a->nums.chunks);
+    free(a->syms.chunks);
+    memset(a, 0, sizeof(*a));
+}
+
 size_t expr_mark(const ExprArena* a) {
     return a->used;
 }
@@ -354,13 +473,13 @@ ExprIndex expr_copy(ExprArena* a, ExprIndex root) {
     if (root == INVALID_INDEX) return INVALID_INDEX;
     ExprIndex s = expr_start(a, root);
     for (ExprIndex i = s; i <= root; i++) {
-        Expr e = a->pool[i];
+        Expr e = (*cc_node(a, i));
         if (e.type == EXPR_NUMBER) {
             uint32_t slot = cc_new_num(a);
-            mpq_set(a->nums.pool[slot], a->nums.pool[e.ctx]);
+            mpq_set(cc_numslot(a, slot), cc_numslot(a, e.ctx));
             e.ctx = slot;
         } else if (cc_has_sym(e.type)) {
-            e.ctx = cc_new_sym(a, a->syms.pool[e.ctx]);
+            e.ctx = cc_new_sym(a, (*cc_symslot(a, e.ctx)));
         }
         cc_push_node(a, e.type, e.ctx);
     }
@@ -389,27 +508,27 @@ ExprIndex expr_keep(ExprArena* a, size_t mark, ExprIndex root) {
     // compact them by swapping as we go.
     size_t nbase = a->nums.used, sbase = a->syms.used;
     for (size_t i = mark; i < a->used; i++) {
-        if (a->pool[i].type == EXPR_NUMBER) nbase--;
-        else if (cc_has_sym(a->pool[i].type)) sbase--;
+        if (cc_node(a, i)->type == EXPR_NUMBER) nbase--;
+        else if (cc_has_sym(cc_node(a, i)->type)) sbase--;
     }
     size_t dst = mark, nd = nbase, sd = sbase;
     for (ExprIndex i = s; i <= root; i++) {
-        Expr e = a->pool[i];
+        Expr e = (*cc_node(a, i));
         if (e.type == EXPR_NUMBER) {
-            if (e.ctx != nd) mpq_swap(a->nums.pool[nd], a->nums.pool[e.ctx]);
+            if (e.ctx != nd) mpq_swap(cc_numslot(a, nd), cc_numslot(a, e.ctx));
             e.ctx = (uint32_t)nd++;
         } else if (cc_has_sym(e.type)) {
             if (e.ctx != sd) {
-                char* t = a->syms.pool[sd];
-                a->syms.pool[sd] = a->syms.pool[e.ctx];
-                a->syms.pool[e.ctx] = t;
+                char* t = (*cc_symslot(a, sd));
+                (*cc_symslot(a, sd)) = (*cc_symslot(a, e.ctx));
+                (*cc_symslot(a, e.ctx)) = t;
             }
             e.ctx = (uint32_t)sd++;
         }
-        a->pool[dst++] = e;
+        (*cc_node(a, dst++)) = e;
     }
-    while (a->nums.used > nd) mpq_clear(a->nums.pool[--a->nums.used]);
-    while (a->syms.used > sd) free(a->syms.pool[--a->syms.used]);
+    while (a->nums.used > nd) mpq_clear(cc_numslot(a, --a->nums.used));
+    while (a->syms.used > sd) free((*cc_symslot(a, --a->syms.used)));
     a->used = dst;
     return dst - 1;
 }
@@ -423,15 +542,15 @@ Expr* expr_at(ExprArena* a, ExprIndex index) {
         fprintf(stderr, "error out of range expr index %zu\n", index);
         exit(1);
     }
-    return &a->pool[index];
+    return cc_node(a, index);
 }
 
 ExprType expr_type(const ExprArena* a, ExprIndex idx) {
-    return a->pool[idx].type;
+    return cc_node(a, idx)->type;
 }
 
 uint32_t expr_arity(const ExprArena* a, ExprIndex idx) {
-    const Expr* e = &a->pool[idx];
+    const Expr* e = cc_node(a, idx);
     switch (e->type) {
         case EXPR_NUMBER:
         case EXPR_SYMBOL: return 0;
@@ -441,6 +560,7 @@ uint32_t expr_arity(const ExprArena* a, ExprIndex idx) {
         case EXPR_FUNC:
         case EXPR_DIFF:
         case EXPR_INT:    return 1;
+        case EXPR_MATRIX: return (e->ctx >> 16) * (e->ctx & 0xFFFFu);
     }
     return 0;
 }
@@ -473,17 +593,17 @@ ExprIndex expr_child(const ExprArena* a, ExprIndex idx, uint32_t k) {
 mpq_t* expr_value(ExprArena* a, ExprIndex idx) {
     Expr* e = expr_at(a, idx);
     if (e->type != EXPR_NUMBER) cc_die("expr_value: not a number");
-    return &a->nums.pool[e->ctx];
+    return (mpq_t*)cc_numslot(a, e->ctx);
 }
 
 const char* expr_name(const ExprArena* a, ExprIndex idx) {
-    if (!cc_has_sym(a->pool[idx].type)) cc_die("expr_name: node has no name");
+    if (!cc_has_sym(cc_node(a, idx)->type)) cc_die("expr_name: node has no name");
     return cc_sym(a, idx);
 }
 
 FuncType expr_ftype(const ExprArena* a, ExprIndex idx) {
-    if (a->pool[idx].type != EXPR_FUNC) cc_die("expr_ftype: not a function");
-    return (FuncType)a->pool[idx].ctx;
+    if (cc_node(a, idx)->type != EXPR_FUNC) cc_die("expr_ftype: not a function");
+    return (FuncType)cc_node(a, idx)->ctx;
 }
 
 int expr_equal(const ExprArena* a, ExprIndex x, ExprIndex y) {
@@ -495,13 +615,13 @@ int expr_equal(const ExprArena* a, ExprIndex x, ExprIndex y) {
     ExprIndex xs = expr_start(a, x), ys = expr_start(a, y);
     if (x - xs != y - ys) return 0;
     for (size_t k = 0; k <= x - xs; k++) {
-        const Expr* p = &a->pool[xs + k];
-        const Expr* q = &a->pool[ys + k];
+        const Expr* p = cc_node(a, xs + k);
+        const Expr* q = cc_node(a, ys + k);
         if (p->type != q->type) return 0;
         if (p->type == EXPR_NUMBER) {
-            if (!mpq_equal(a->nums.pool[p->ctx], a->nums.pool[q->ctx])) return 0;
+            if (!mpq_equal(cc_numslot(a, p->ctx), cc_numslot(a, q->ctx))) return 0;
         } else if (cc_has_sym(p->type)) {
-            if (strcmp(a->syms.pool[p->ctx], a->syms.pool[q->ctx]) != 0) return 0;
+            if (strcmp((*cc_symslot(a, p->ctx)), (*cc_symslot(a, q->ctx))) != 0) return 0;
         } else if (p->ctx != q->ctx) {
             return 0;
         }
@@ -515,17 +635,17 @@ int expr_equal(const ExprArena* a, ExprIndex x, ExprIndex y) {
 
 ExprIndex expr_number(ExprArena* a, const char* num_str) {
     uint32_t slot = cc_new_num(a);
-    if (mpq_set_str(a->nums.pool[slot], num_str, 10) != 0) {
+    if (mpq_set_str(cc_numslot(a, slot), num_str, 10) != 0) {
         fprintf(stderr, "Invalid rational string: %s\n", num_str);
         exit(1);
     }
-    mpq_canonicalize(a->nums.pool[slot]);
+    mpq_canonicalize(cc_numslot(a, slot));
     return cc_push_node(a, EXPR_NUMBER, slot);
 }
 
 ExprIndex expr_number_mpq(ExprArena* a, const mpq_t value) {
     uint32_t slot = cc_new_num(a);
-    mpq_set(a->nums.pool[slot], value);
+    mpq_set(cc_numslot(a, slot), value);
     return cc_push_node(a, EXPR_NUMBER, slot);
 }
 
@@ -635,13 +755,13 @@ static const char* func_type_name(FuncType f) {
 }
 
 static void cc_write(const ExprArena* a, ExprIndex i, CcStr* s) {
-    const Expr* e = &a->pool[i];
+    const Expr* e = cc_node(a, i);
     switch (e->type) {
         case EXPR_NUMBER:
-            cc_str_mpq(s, a->nums.pool[e->ctx]);
+            cc_str_mpq(s, cc_numslot(a, e->ctx));
             break;
         case EXPR_SYMBOL:
-            cc_str_put(s, a->syms.pool[e->ctx]);
+            cc_str_put(s, (*cc_symslot(a, e->ctx)));
             break;
         case EXPR_ADD:
         case EXPR_MUL: {
@@ -680,7 +800,7 @@ static void cc_write(const ExprArena* a, ExprIndex i, CcStr* s) {
             break;
         case EXPR_DIFF:
             cc_str_put(s, "d/d");
-            cc_str_put(s, a->syms.pool[e->ctx]);
+            cc_str_put(s, (*cc_symslot(a, e->ctx)));
             cc_str_put(s, "(");
             cc_write(a, i - 1, s);
             cc_str_put(s, ")");
@@ -689,8 +809,23 @@ static void cc_write(const ExprArena* a, ExprIndex i, CcStr* s) {
             cc_str_put(s, "∫(");
             cc_write(a, i - 1, s);
             cc_str_put(s, ")d");
-            cc_str_put(s, a->syms.pool[e->ctx]);
+            cc_str_put(s, (*cc_symslot(a, e->ctx)));
             break;
+        case EXPR_MATRIX: { // [a, b; c, d]
+            ExprIndex* ent = cc_entries(a, i);
+            uint32_t r = cc_rows(a, i), c = cc_cols(a, i);
+            cc_str_put(s, "[");
+            for (uint32_t row = 0; row < r; row++) {
+                if (row) cc_str_put(s, "; ");
+                for (uint32_t col = 0; col < c; col++) {
+                    if (col) cc_str_put(s, ", ");
+                    cc_write(a, ent[row * c + col], s);
+                }
+            }
+            cc_str_put(s, "]");
+            free(ent);
+            break;
+        }
         default: {
             char buf[32];
             snprintf(buf, sizeof(buf), "<expr_type_%d>", (int)e->type);
@@ -718,16 +853,17 @@ void expr_print(const ExprArena* a, ExprIndex idx) {
 }
 
 static void cc_label(const ExprArena* a, ExprIndex i, char* buf, size_t n) {
-    const Expr* e = &a->pool[i];
+    const Expr* e = cc_node(a, i);
     switch (e->type) {
-        case EXPR_NUMBER: gmp_snprintf(buf, n, "NUMBER: %Qd", a->nums.pool[e->ctx]); break;
-        case EXPR_SYMBOL: snprintf(buf, n, "SYMBOL: %s", a->syms.pool[e->ctx]); break;
+        case EXPR_NUMBER: gmp_snprintf(buf, n, "NUMBER: %Qd", cc_numslot(a, e->ctx)); break;
+        case EXPR_SYMBOL: snprintf(buf, n, "SYMBOL: %s", (*cc_symslot(a, e->ctx))); break;
         case EXPR_ADD:    snprintf(buf, n, "ADD/%u", e->ctx); break;
         case EXPR_MUL:    snprintf(buf, n, "MUL/%u", e->ctx); break;
         case EXPR_POW:    snprintf(buf, n, "POW"); break;
         case EXPR_FUNC:   snprintf(buf, n, "FUNC: %s", func_type_name((FuncType)e->ctx)); break;
-        case EXPR_DIFF:   snprintf(buf, n, "DIFF w.r.t. %s", a->syms.pool[e->ctx]); break;
-        case EXPR_INT:    snprintf(buf, n, "INTEGRAL w.r.t. %s", a->syms.pool[e->ctx]); break;
+        case EXPR_DIFF:   snprintf(buf, n, "DIFF w.r.t. %s", (*cc_symslot(a, e->ctx))); break;
+        case EXPR_MATRIX: snprintf(buf, n, "MATRIX %ux%u", e->ctx >> 16, e->ctx & 0xFFFFu); break;
+        case EXPR_INT:    snprintf(buf, n, "INTEGRAL w.r.t. %s", (*cc_symslot(a, e->ctx))); break;
         default:          snprintf(buf, n, "???"); break;
     }
 }
@@ -771,7 +907,7 @@ ExprIndex expr_substitute(ExprArena* a, ExprIndex root, const char* symbol, cons
     // Leaves map to leaves, so the postfix layout is preserved node for node.
     ExprIndex s = expr_start(a, root);
     for (ExprIndex i = s; i <= root; i++) {
-        ExprType t = a->pool[i].type;
+        ExprType t = cc_node(a, i)->type;
         if (t == EXPR_SYMBOL && strcmp(cc_sym(a, i), symbol) == 0) {
             expr_number(a, value_str);
         } else if ((t == EXPR_DIFF || t == EXPR_INT) && strcmp(cc_sym(a, i), symbol) == 0) {
@@ -780,13 +916,13 @@ ExprIndex expr_substitute(ExprArena* a, ExprIndex root, const char* symbol, cons
             expr_reset(a, mark);
             return INVALID_INDEX;
         } else {
-            Expr e = a->pool[i];
+            Expr e = (*cc_node(a, i));
             if (t == EXPR_NUMBER) {
                 uint32_t slot = cc_new_num(a);
-                mpq_set(a->nums.pool[slot], a->nums.pool[e.ctx]);
+                mpq_set(cc_numslot(a, slot), cc_numslot(a, e.ctx));
                 e.ctx = slot;
             } else if (cc_has_sym(t)) {
-                e.ctx = cc_new_sym(a, a->syms.pool[e.ctx]);
+                e.ctx = cc_new_sym(a, (*cc_symslot(a, e.ctx)));
             }
             cc_push_node(a, e.type, e.ctx);
         }
@@ -806,13 +942,13 @@ double expr_eval_numeric(const ExprArena* a, ExprIndex root) {
     size_t top = 0;
 
     for (ExprIndex i = s; i <= root; i++) {
-        const Expr* e = &a->pool[i];
+        const Expr* e = cc_node(a, i);
         switch (e->type) {
             case EXPR_NUMBER:
-                vals[top++] = mpq_get_d(a->nums.pool[e->ctx]);
+                vals[top++] = mpq_get_d(cc_numslot(a, e->ctx));
                 break;
             case EXPR_SYMBOL:
-                fprintf(stderr, "Cannot evaluate expression with free symbol: %s\n", a->syms.pool[e->ctx]);
+                fprintf(stderr, "Cannot evaluate expression with free symbol: %s\n", (*cc_symslot(a, e->ctx)));
                 exit(1);
             case EXPR_ADD:
             case EXPR_MUL: {
@@ -849,6 +985,9 @@ double expr_eval_numeric(const ExprArena* a, ExprIndex root) {
                 vals[top - 1] = x;
                 break;
             }
+            case EXPR_MATRIX:
+                fprintf(stderr, "expr_eval_numeric: expression is a matrix; use expr_eval_numeric_matrix.\n");
+                exit(1);
             case EXPR_DIFF:
             case EXPR_INT:
                 fprintf(stderr, "Cannot numerically evaluate an unevaluated %s; simplify first.\n",
@@ -872,7 +1011,7 @@ double expr_eval_numeric(const ExprArena* a, ExprIndex root) {
 
 static ExprIndex cc_diff(ExprArena* a, ExprIndex i, const char* var) {
     size_t mark = expr_mark(a);
-    Expr e = a->pool[i];
+    Expr e = (*cc_node(a, i));
 
     switch (e.type) {
         case EXPR_NUMBER:
@@ -929,13 +1068,61 @@ static ExprIndex cc_diff(ExprArena* a, ExprIndex i, const char* var) {
                 mpq_t one;
                 mpq_init(one);
                 mpq_set_ui(one, 1, 1);
-                mpq_sub(a->nums.pool[a->pool[nm1].ctx], a->nums.pool[a->pool[nm1].ctx], one);
+                mpq_sub(cc_numslot(a, cc_node(a, nm1)->ctx), cc_numslot(a, cc_node(a, nm1)->ctx), one);
                 mpq_clear(one);
                 cc_push_node(a, EXPR_POW, 0);
                 return cc_push_node(a, EXPR_MUL, 2);
             }
-            fprintf(stderr, "Power rule for general expressions not implemented yet.\n");
-            return INVALID_INDEX;
+            // Matrix powers do not commute with their derivative: (M^2)' = M'M + MM'.
+            // simplify evaluates them first, so only unevaluated forms end up here.
+            if (cc_contains(a, base, EXPR_MATRIX, NULL)) return INVALID_INDEX;
+            bool db = cc_contains(a, base, EXPR_SYMBOL, var), de = cc_contains(a, exponent, EXPR_SYMBOL, var);
+            if (!db && !de) return cc_push_num_si(a, 0, 1);
+            if (!de) {
+                // (u^n)' = n * u^(n-1) * u'
+                expr_copy(a, exponent);
+                expr_copy(a, base);
+                expr_copy(a, exponent);
+                cc_push_num_si(a, -1, 1);
+                cc_push_node(a, EXPR_ADD, 2);
+                cc_push_node(a, EXPR_POW, 0);
+                if (cc_diff(a, base, var) == INVALID_INDEX) {
+                    expr_reset(a, mark);
+                    return INVALID_INDEX;
+                }
+                return cc_push_node(a, EXPR_MUL, 3);
+            }
+            if (!db) {
+                // (c^v)' = c^v * log(c) * v'
+                expr_copy(a, i);
+                expr_copy(a, base);
+                cc_push_node(a, EXPR_FUNC, FUNC_LOG);
+                if (cc_diff(a, exponent, var) == INVALID_INDEX) {
+                    expr_reset(a, mark);
+                    return INVALID_INDEX;
+                }
+                return cc_push_node(a, EXPR_MUL, 3);
+            }
+            // (u^v)' = u^v * (v' * log(u) + v * u' * u^-1)
+            expr_copy(a, i);
+            if (cc_diff(a, exponent, var) == INVALID_INDEX) {
+                expr_reset(a, mark);
+                return INVALID_INDEX;
+            }
+            expr_copy(a, base);
+            cc_push_node(a, EXPR_FUNC, FUNC_LOG);
+            cc_push_node(a, EXPR_MUL, 2);
+            expr_copy(a, exponent);
+            if (cc_diff(a, base, var) == INVALID_INDEX) {
+                expr_reset(a, mark);
+                return INVALID_INDEX;
+            }
+            expr_copy(a, base);
+            cc_push_num_si(a, -1, 1);
+            cc_push_node(a, EXPR_POW, 0);
+            cc_push_node(a, EXPR_MUL, 3);
+            cc_push_node(a, EXPR_ADD, 2);
+            return cc_push_node(a, EXPR_MUL, 2);
         }
 
         case EXPR_FUNC: {
@@ -972,6 +1159,20 @@ static ExprIndex cc_diff(ExprArena* a, ExprIndex i, const char* var) {
             return cc_push_node(a, EXPR_MUL, 2);
         }
 
+        case EXPR_MATRIX: { // elementwise
+            ExprIndex* ent = cc_entries(a, i);
+            uint32_t n = expr_arity(a, i);
+            for (uint32_t k = 0; k < n; k++) {
+                if (cc_diff(a, ent[k], var) == INVALID_INDEX) {
+                    free(ent);
+                    expr_reset(a, mark);
+                    return INVALID_INDEX;
+                }
+            }
+            free(ent);
+            return cc_push_node(a, EXPR_MATRIX, e.ctx);
+        }
+
         case EXPR_DIFF:
         case EXPR_INT:
             // Nested unevaluated operators: simplify evaluates the inner one first.
@@ -1003,7 +1204,7 @@ static ExprIndex cc_int_fail(const ExprArena* a, ExprIndex i) {
 
 static ExprIndex cc_int(ExprArena* a, ExprIndex i, const char* var) {
     size_t mark = expr_mark(a);
-    Expr e = a->pool[i];
+    Expr e = (*cc_node(a, i));
 
     switch (e.type) {
         case EXPR_NUMBER:
@@ -1086,7 +1287,7 @@ static ExprIndex cc_int(ExprArena* a, ExprIndex i, const char* var) {
                 }
                 // ∫x^n dx = 1/(n+1) * x^(n+1)
                 ExprIndex coeff = expr_number_mpq(a, np1);
-                mpq_inv(a->nums.pool[a->pool[coeff].ctx], np1);
+                mpq_inv(cc_numslot(a, cc_node(a, coeff)->ctx), np1);
                 expr_copy(a, base);
                 expr_number_mpq(a, np1);
                 mpq_clear(np1);
@@ -1125,6 +1326,20 @@ static ExprIndex cc_int(ExprArena* a, ExprIndex i, const char* var) {
                     fprintf(stderr, "Unknown function in Integration.\n");
                     exit(1);
             }
+        }
+
+        case EXPR_MATRIX: { // elementwise
+            ExprIndex* ent = cc_entries(a, i);
+            uint32_t n = expr_arity(a, i);
+            for (uint32_t k = 0; k < n; k++) {
+                if (cc_int(a, ent[k], var) == INVALID_INDEX) {
+                    free(ent);
+                    expr_reset(a, mark);
+                    return INVALID_INDEX;
+                }
+            }
+            free(ent);
+            return cc_push_node(a, EXPR_MATRIX, e.ctx);
         }
 
         case EXPR_DIFF:
@@ -1203,7 +1418,7 @@ static int cc_kind_rank(ExprType t) {
 
 int expr_compare(const ExprArena* a, ExprIndex u, ExprIndex v) {
     if (u == v) return 0;
-    ExprType tu = a->pool[u].type, tv = a->pool[v].type;
+    ExprType tu = cc_node(a, u)->type, tv = cc_node(a, v)->type;
 
     if (tu == EXPR_NUMBER && tv == EXPR_NUMBER) return cc_sign(mpq_cmp(*cc_num(a, u), *cc_num(a, v)));
     if (tu == EXPR_NUMBER) return -1;
@@ -1229,14 +1444,24 @@ int expr_compare(const ExprArena* a, ExprIndex u, ExprIndex v) {
                 return c ? c : expr_compare(a, u - 1, v - 1);
             }
             case EXPR_FUNC: {
-                int c = strcmp(func_type_name((FuncType)a->pool[u].ctx),
-                               func_type_name((FuncType)a->pool[v].ctx));
+                int c = strcmp(func_type_name((FuncType)cc_node(a, u)->ctx),
+                               func_type_name((FuncType)cc_node(a, v)->ctx));
                 return c ? cc_sign(c) : expr_compare(a, u - 1, v - 1);
             }
             case EXPR_DIFF:
             case EXPR_INT: {
                 int c = strcmp(cc_sym(a, u), cc_sym(a, v));
                 return c ? cc_sign(c) : expr_compare(a, u - 1, v - 1);
+            }
+            case EXPR_MATRIX: {
+                uint32_t cu = cc_node(a, u)->ctx, cv = cc_node(a, v)->ctx;
+                if (cu != cv) return cu < cv ? -1 : 1;
+                ExprIndex* eu = cc_entries(a, u);
+                ExprIndex* ev = cc_entries(a, v);
+                int c = cc_cmp_lists(a, eu, expr_arity(a, u), ev, expr_arity(a, v));
+                free(eu);
+                free(ev);
+                return c;
             }
             default:
                 return 0;
@@ -1296,7 +1521,7 @@ static void cc_list_free(CcList* l) {
 
 // Append the operands of i if it is a node of type t, otherwise i itself.
 static void cc_list_flatten(const ExprArena* a, CcList* l, ExprIndex i, ExprType t) {
-    if (a->pool[i].type != t) {
+    if (cc_node(a, i)->type != t) {
         cc_list_push(l, i);
         return;
     }
@@ -1305,12 +1530,6 @@ static void cc_list_flatten(const ExprArena* a, CcList* l, ExprIndex i, ExprType
     ExprIndex* kids = cc_kids(a, i, &n, buf);
     for (uint32_t k = 0; k < n; k++) cc_list_push(l, kids[k]);
     cc_kids_free(kids, buf);
-}
-
-static void* cc_alloc(size_t n, size_t size) {
-    void* p = malloc((n ? n : 1) * size);
-    if (!p) cc_die("out of memory");
-    return p;
 }
 
 // Stable merge sort of ids[0..n) by key[ids[i]] under expr_compare.
@@ -1333,6 +1552,9 @@ static void cc_sort_ids(const ExprArena* a, size_t* ids, size_t n, const ExprInd
 }
 
 static ExprIndex cc_simplify(ExprArena* a, ExprIndex i);
+static ExprIndex cc_mat_sum(ExprArena* a, const ExprIndex* ops, size_t n);
+static ExprIndex cc_mat_product(ExprArena* a, const ExprIndex* ops, size_t n);
+static ExprIndex cc_mat_power(ExprArena* a, ExprIndex B, ExprIndex X);
 static ExprIndex cc_canon_add(ExprArena* a, const ExprIndex* ops, size_t n_ops);
 static ExprIndex cc_canon_mul(ExprArena* a, const ExprIndex* ops, size_t n_ops);
 static ExprIndex cc_simplify_pow(ExprArena* a, ExprIndex B, ExprIndex X);
@@ -1369,7 +1591,7 @@ static void cc_term_coeff(const ExprArena* a, ExprIndex t, mpq_t c) {
 static ExprIndex cc_push_scaled(ExprArena* a, ExprIndex t, const mpq_t f) {
     if (cc_is(a, t, EXPR_NUMBER)) {
         uint32_t slot = cc_new_num(a);
-        mpq_mul(a->nums.pool[slot], *cc_num(a, t), f);
+        mpq_mul(cc_numslot(a, slot), *cc_num(a, t), f);
         return cc_push_node(a, EXPR_NUMBER, slot);
     }
     mpq_t c;
@@ -1649,7 +1871,7 @@ static ExprIndex cc_simplify_pow(ExprArena* a, ExprIndex B, ExprIndex X) {
         long n = mpz_get_si(mpq_numref(*cc_num(a, X)));
         unsigned long m = n < 0 ? 0UL - (unsigned long)n : (unsigned long)n;
         uint32_t slot = cc_new_num(a);
-        mpq_ptr q = a->nums.pool[slot];
+        mpq_ptr q = cc_numslot(a, slot);
         mpz_pow_ui(mpq_numref(q), mpq_numref(*cc_num(a, B)), m);
         mpz_pow_ui(mpq_denref(q), mpq_denref(*cc_num(a, B)), m);
         if (n < 0) mpq_inv(q, q);
@@ -1690,7 +1912,7 @@ static ExprIndex cc_simplify_pow(ExprArena* a, ExprIndex B, ExprIndex X) {
 
 static ExprIndex cc_simplify(ExprArena* a, ExprIndex i) {
     size_t mark = expr_mark(a);
-    Expr e = a->pool[i];
+    Expr e = (*cc_node(a, i));
 
     switch (e.type) {
         case EXPR_NUMBER:
@@ -1704,8 +1926,14 @@ static ExprIndex cc_simplify(ExprArena* a, ExprIndex i) {
             if (n == 0) return cc_push_num_si(a, is_add ? 0 : 1, 1);
             ExprIndex buf[CC_KIDS_INLINE];
             ExprIndex* ops = cc_kids(a, i, &n, buf);
-            for (uint32_t k = 0; k < n; k++) ops[k] = cc_simplify(a, ops[k]);
-            ExprIndex r = is_add ? cc_canon_add(a, ops, n) : cc_canon_mul(a, ops, n);
+            bool matrices = false;
+            for (uint32_t k = 0; k < n; k++) {
+                ops[k] = cc_simplify(a, ops[k]);
+                matrices |= cc_is(a, ops[k], EXPR_MATRIX);
+            }
+            ExprIndex r;
+            if (matrices) r = is_add ? cc_mat_sum(a, ops, n) : cc_mat_product(a, ops, n);
+            else r = is_add ? cc_canon_add(a, ops, n) : cc_canon_mul(a, ops, n);
             cc_kids_free(ops, buf);
             return expr_keep(a, mark, r);
         }
@@ -1713,14 +1941,21 @@ static ExprIndex cc_simplify(ExprArena* a, ExprIndex i) {
         case EXPR_POW: {
             ExprIndex B = cc_simplify(a, expr_child(a, i, 0));
             ExprIndex X = cc_simplify(a, i - 1);
+            if (cc_is(a, B, EXPR_MATRIX) || cc_is(a, X, EXPR_MATRIX))
+                return expr_keep(a, mark, cc_mat_power(a, B, X));
             return expr_keep(a, mark, cc_simplify_pow(a, B, X));
         }
 
         case EXPR_FUNC: {
             ExprIndex A = cc_simplify(a, i - 1);
             FuncType f = (FuncType)e.ctx;
-            bool inner_log = cc_is(a, A, EXPR_FUNC) && a->pool[A].ctx == FUNC_LOG;
-            bool inner_exp = cc_is(a, A, EXPR_FUNC) && a->pool[A].ctx == FUNC_EXP;
+            if (cc_is(a, A, EXPR_MATRIX)) {
+                fprintf(stderr, "cymcalc: %s of a matrix is not supported; apply it to the entries\n",
+                        func_type_name(f));
+                exit(1);
+            }
+            bool inner_log = cc_is(a, A, EXPR_FUNC) && cc_node(a, A)->ctx == FUNC_LOG;
+            bool inner_exp = cc_is(a, A, EXPR_FUNC) && cc_node(a, A)->ctx == FUNC_EXP;
             ExprIndex r;
             if (f == FUNC_SIN && cc_is_num_si(a, A, 0)) r = cc_push_num_si(a, 0, 1);
             else if ((f == FUNC_COS || f == FUNC_EXP) && cc_is_num_si(a, A, 0)) r = cc_push_num_si(a, 1, 1);
@@ -1733,7 +1968,7 @@ static ExprIndex cc_simplify(ExprArena* a, ExprIndex i) {
         case EXPR_DIFF:
         case EXPR_INT: {
             // Evaluate the operator if we can, otherwise keep it symbolic.
-            const char* var = a->syms.pool[e.ctx];
+            const char* var = (*cc_symslot(a, e.ctx));
             ExprIndex inner = cc_simplify(a, i - 1);
             size_t inner_mark = expr_mark(a);
             ExprIndex done = e.type == EXPR_DIFF ? cc_diff(a, inner, var) : cc_int(a, inner, var);
@@ -1741,6 +1976,15 @@ static ExprIndex cc_simplify(ExprArena* a, ExprIndex i) {
                 return expr_keep(a, mark, cc_simplify(a, done));
             expr_reset(a, inner_mark);
             return cc_push_node(a, e.type, cc_new_sym(a, var));
+        }
+
+        case EXPR_MATRIX: {
+            ExprIndex* ent = cc_entries(a, i);
+            uint32_t n = expr_arity(a, i);
+            for (uint32_t k = 0; k < n; k++)
+                if (cc_is(a, cc_simplify(a, ent[k]), EXPR_MATRIX)) cc_die("matrix entries must be scalars");
+            free(ent);
+            return cc_push_node(a, EXPR_MATRIX, e.ctx); // entries sit right below
         }
 
         default:
@@ -1753,6 +1997,656 @@ ExprIndex expr_simplify(ExprArena* a, ExprIndex e) {
     if (e == INVALID_INDEX) return INVALID_INDEX;
     size_t mark = expr_mark(a);
     return cc_finish(a, mark, cc_simplify(a, e));
+}
+
+//-----------------------------------------------
+// Expansion
+//-----------------------------------------------
+// Works on canonical input. A partial product is kept as the operands of a
+// scratch ADD node; each factor multiplies every term of it, and the new
+// partial product slides down over the old one.
+
+static bool cc_mul_has_sum(const ExprArena* a, ExprIndex p) {
+    if (!cc_is(a, p, EXPR_MUL)) return false;
+    ExprIndex buf[CC_KIDS_INLINE];
+    uint32_t n;
+    ExprIndex* kids = cc_kids(a, p, &n, buf);
+    bool found = false;
+    for (uint32_t k = 0; k < n && !found; k++) found = cc_is(a, kids[k], EXPR_ADD);
+    cc_kids_free(kids, buf);
+    return found;
+}
+
+// Product of already expanded factors, multiplied out over every sum factor.
+static ExprIndex cc_expand_product(ExprArena* a, const ExprIndex* fs, size_t n) {
+    size_t mark = expr_mark(a);
+    cc_push_num_si(a, 1, 1);
+    ExprIndex acc = cc_push_node(a, EXPR_ADD, 1);
+
+    for (size_t f = 0; f < n; f++) {
+        size_t round = expr_start(a, acc);
+        ExprIndex abuf[CC_KIDS_INLINE], fbuf[CC_KIDS_INLINE];
+        uint32_t na, nf = 1;
+        ExprIndex* ts = cc_kids(a, acc, &na, abuf);
+        ExprIndex* ss = fbuf;
+        if (cc_is(a, fs[f], EXPR_ADD)) ss = cc_kids(a, fs[f], &nf, fbuf);
+        else fbuf[0] = fs[f];
+
+        uint32_t count = 0;
+        for (uint32_t i = 0; i < na; i++) {
+            for (uint32_t j = 0; j < nf; j++) {
+                size_t pmark = expr_mark(a);
+                ExprIndex pair[2];
+                pair[0] = ts[i];
+                pair[1] = ss[j];
+                ExprIndex p = cc_canon_mul(a, pair, 2);
+                if (cc_mul_has_sum(a, p)) {
+                    // merged powers produced a sum factor, e.g. (1+x)^(1/2) * (1+x)^(1/2)
+                    ExprIndex kbuf[CC_KIDS_INLINE];
+                    uint32_t nk;
+                    ExprIndex* ks = cc_kids(a, p, &nk, kbuf);
+                    p = expr_keep(a, pmark, cc_expand_product(a, ks, nk));
+                    cc_kids_free(ks, kbuf);
+                }
+                if (cc_is(a, p, EXPR_ADD)) {
+                    count += cc_node(a, p)->ctx;
+                    expr_pop(a); // splice: its terms stay on the stack
+                } else {
+                    count++;
+                }
+            }
+        }
+        cc_kids_free(ts, abuf);
+        if (ss != fbuf) cc_kids_free(ss, fbuf);
+        acc = expr_keep(a, round, cc_push_node(a, EXPR_ADD, count));
+    }
+
+    ExprIndex buf[CC_KIDS_INLINE];
+    uint32_t nt;
+    ExprIndex* terms = cc_kids(a, acc, &nt, buf);
+    ExprIndex r = cc_canon_add(a, terms, nt);
+    cc_kids_free(terms, buf);
+    return expr_keep(a, mark, r);
+}
+
+static bool cc_small_int(const ExprArena* a, ExprIndex x, long* n) {
+    if (!cc_is(a, x, EXPR_NUMBER)) return false;
+    const mpq_t* q = cc_num(a, x);
+    if (mpz_cmp_ui(mpq_denref(*q), 1) != 0 || !mpz_fits_slong_p(mpq_numref(*q))) return false;
+    *n = mpz_get_si(mpq_numref(*q));
+    return true;
+}
+
+static ExprIndex cc_expand(ExprArena* a, ExprIndex i) {
+    size_t mark = expr_mark(a);
+    Expr e = *cc_node(a, i);
+    ExprIndex r;
+
+    switch (e.type) {
+        case EXPR_ADD:
+        case EXPR_MUL: {
+            ExprIndex buf[CC_KIDS_INLINE];
+            uint32_t n;
+            ExprIndex* ops = cc_kids(a, i, &n, buf);
+            for (uint32_t k = 0; k < n; k++) ops[k] = cc_expand(a, ops[k]);
+            r = e.type == EXPR_ADD ? cc_canon_add(a, ops, n) : cc_expand_product(a, ops, n);
+            cc_kids_free(ops, buf);
+            break;
+        }
+        case EXPR_POW: {
+            ExprIndex B = cc_expand(a, expr_child(a, i, 0));
+            ExprIndex X = cc_expand(a, i - 1);
+            long n;
+            if (cc_is(a, B, EXPR_ADD) && cc_small_int(a, X, &n) && n > 0) {
+                // (a + b)^n as an n-fold product. Negative powers stay as they
+                // are so they keep merging; cc_expand_denoms handles them last.
+                ExprIndex* fs = (ExprIndex*)cc_alloc((size_t)n, sizeof(ExprIndex));
+                for (long k = 0; k < n; k++) fs[k] = B;
+                r = cc_expand_product(a, fs, (size_t)n);
+                free(fs);
+            } else {
+                r = cc_simplify_pow(a, B, X);
+            }
+            break;
+        }
+        case EXPR_FUNC:
+            cc_expand(a, i - 1);
+            r = cc_simplify(a, cc_push_node(a, EXPR_FUNC, e.ctx));
+            break;
+        case EXPR_DIFF:
+        case EXPR_INT:
+            cc_expand(a, i - 1);
+            r = cc_push_node(a, e.type, cc_new_sym(a, cc_sym(a, i)));
+            break;
+        case EXPR_MATRIX: {
+            ExprIndex* ent = cc_entries(a, i);
+            uint32_t n = expr_arity(a, i);
+            for (uint32_t k = 0; k < n; k++) cc_expand(a, ent[k]);
+            free(ent);
+            r = cc_push_node(a, EXPR_MATRIX, e.ctx);
+            break;
+        }
+        default:
+            return expr_copy(a, i);
+    }
+    return expr_keep(a, mark, r);
+}
+
+static bool cc_is_big_denom(const ExprArena* a, ExprIndex i) {
+    long n;
+    return cc_is(a, i, EXPR_POW) && cc_is(a, expr_child(a, i, 0), EXPR_ADD) &&
+           cc_small_int(a, i - 1, &n) && n <= -2;
+}
+
+// Rewrite every S^-n (S a sum, n >= 2) as (S^n multiplied out)^-1.
+static ExprIndex cc_expand_denoms(ExprArena* a, ExprIndex i) {
+    size_t mark = expr_mark(a);
+    Expr e = *cc_node(a, i);
+    if (cc_is_big_denom(a, i)) {
+        long n;
+        cc_small_int(a, i - 1, &n);
+        ExprIndex S = expr_child(a, i, 0);
+        ExprIndex* fs = (ExprIndex*)cc_alloc((size_t)-n, sizeof(ExprIndex));
+        for (long k = 0; k < -n; k++) fs[k] = S;
+        ExprIndex P = cc_expand_product(a, fs, (size_t)-n);
+        free(fs);
+        // multiplying out can create new denominators, e.g. (x^-1 + (5+x)^-2)^2
+        cc_expand_denoms(a, P);
+        cc_push_num_si(a, -1, 1);
+        return expr_keep(a, mark, cc_push_node(a, EXPR_POW, 0)); // re-sorted by the caller
+    }
+    uint32_t n = expr_arity(a, i);
+    if (n == 0) return expr_copy(a, i);
+    ExprIndex buf[CC_KIDS_INLINE];
+    ExprIndex* kids = cc_kids(a, i, &n, buf);
+    for (uint32_t k = 0; k < n; k++) cc_expand_denoms(a, kids[k]);
+    cc_kids_free(kids, buf);
+    uint32_t ctx = cc_has_sym(e.type) ? cc_new_sym(a, cc_sym(a, i)) : e.ctx;
+    return cc_push_node(a, e.type, ctx);
+}
+
+ExprIndex expr_expand(ExprArena* a, ExprIndex e) {
+    if (e == INVALID_INDEX) return INVALID_INDEX;
+    size_t mark = expr_mark(a);
+    ExprIndex x = cc_expand(a, cc_simplify(a, e));
+    bool denoms = false;
+    for (ExprIndex i = expr_start(a, x); i <= x && !denoms; i++) denoms = cc_is_big_denom(a, i);
+    if (denoms) x = cc_simplify(a, cc_expand_denoms(a, x)); // re-sort the rewritten factors
+    return cc_finish(a, mark, x);
+}
+
+//-----------------------------------------------
+// Vectors and matrices
+//-----------------------------------------------
+
+static void cc_die_shapes(const char* what, const ExprArena* a, ExprIndex x, ExprIndex y) {
+    fprintf(stderr, "cymcalc: %s: %ux%u and %ux%u\n", what,
+            cc_rows(a, x), cc_cols(a, x), cc_rows(a, y), cc_cols(a, y));
+    exit(1);
+}
+
+static ExprIndex cc_push_identity(ExprArena* a, uint32_t n) {
+    for (uint32_t i = 0; i < n; i++)
+        for (uint32_t j = 0; j < n; j++) cc_push_num_si(a, i == j, 1);
+    return cc_push_node(a, EXPR_MATRIX, CC_MAT_CTX(n, n));
+}
+
+// Sum of simplified operands, all of them matrices of one shape.
+static ExprIndex cc_mat_sum(ExprArena* a, const ExprIndex* ops, size_t n) {
+    for (size_t k = 0; k < n; k++)
+        if (!cc_is(a, ops[k], EXPR_MATRIX)) cc_die("cannot add a scalar and a matrix");
+    for (size_t k = 1; k < n; k++)
+        if (cc_node(a, ops[k])->ctx != cc_node(a, ops[0])->ctx)
+            cc_die_shapes("matrix sum shape mismatch", a, ops[0], ops[k]);
+    uint32_t r = cc_rows(a, ops[0]), c = cc_cols(a, ops[0]);
+    ExprIndex** ent = (ExprIndex**)cc_alloc(n, sizeof(ExprIndex*));
+    ExprIndex* list = (ExprIndex*)cc_alloc(n, sizeof(ExprIndex));
+    for (size_t k = 0; k < n; k++) ent[k] = cc_entries(a, ops[k]);
+    for (size_t idx = 0; idx < (size_t)r * c; idx++) {
+        for (size_t k = 0; k < n; k++) list[k] = ent[k][idx];
+        cc_canon_add(a, list, n); // each entry lands right after the previous one
+    }
+    for (size_t k = 0; k < n; k++) free(ent[k]);
+    free(ent);
+    free(list);
+    return cc_push_node(a, EXPR_MATRIX, CC_MAT_CTX(r, c));
+}
+
+static ExprIndex cc_mat_mul2(ExprArena* a, ExprIndex A, ExprIndex B) {
+    if (cc_cols(a, A) != cc_rows(a, B)) cc_die_shapes("matrix product shape mismatch", a, A, B);
+    uint32_t ra = cc_rows(a, A), ca = cc_cols(a, A), cb = cc_cols(a, B);
+    ExprIndex* ea = cc_entries(a, A);
+    ExprIndex* eb = cc_entries(a, B);
+    ExprIndex* terms = (ExprIndex*)cc_alloc(ca, sizeof(ExprIndex));
+    for (uint32_t i = 0; i < ra; i++) {
+        for (uint32_t j = 0; j < cb; j++) {
+            size_t m = expr_mark(a);
+            for (uint32_t l = 0; l < ca; l++) {
+                ExprIndex pair[2];
+                pair[0] = ea[(size_t)i * ca + l];
+                pair[1] = eb[(size_t)l * cb + j];
+                terms[l] = cc_canon_mul(a, pair, 2);
+            }
+            expr_keep(a, m, cc_canon_add(a, terms, ca));
+        }
+    }
+    free(ea);
+    free(eb);
+    free(terms);
+    return cc_push_node(a, EXPR_MATRIX, CC_MAT_CTX(ra, cb));
+}
+
+static ExprIndex cc_mat_scale(ExprArena* a, ExprIndex s, ExprIndex M) {
+    ExprIndex* ent = cc_entries(a, M);
+    uint32_t n = expr_arity(a, M);
+    for (uint32_t k = 0; k < n; k++) {
+        ExprIndex pair[2];
+        pair[0] = s;
+        pair[1] = ent[k];
+        cc_canon_mul(a, pair, 2);
+    }
+    free(ent);
+    return cc_push_node(a, EXPR_MATRIX, cc_node(a, M)->ctx);
+}
+
+// Product of simplified operands, some of them matrices. Scalars commute;
+// matrices are multiplied in the order they appear.
+static ExprIndex cc_mat_product(ExprArena* a, const ExprIndex* ops, size_t n) {
+    CcList scalars = {NULL, 0, 0}, mats = {NULL, 0, 0};
+    for (size_t k = 0; k < n; k++) cc_list_push(cc_is(a, ops[k], EXPR_MATRIX) ? &mats : &scalars, ops[k]);
+    ExprIndex M = mats.items[0];
+    for (size_t k = 1; k < mats.n; k++) M = cc_mat_mul2(a, M, mats.items[k]);
+    if (scalars.n) {
+        ExprIndex s = cc_canon_mul(a, scalars.items, scalars.n);
+        if (!cc_is_num_si(a, s, 1)) M = cc_mat_scale(a, s, M);
+    }
+    cc_list_free(&scalars);
+    cc_list_free(&mats);
+    return M;
+}
+
+static ExprIndex cc_inverse(ExprArena* a, ExprIndex M);
+
+static ExprIndex cc_mat_power(ExprArena* a, ExprIndex B, ExprIndex X) {
+    if (cc_is(a, X, EXPR_MATRIX)) cc_die("cannot raise to a matrix power");
+    long n;
+    if (!cc_small_int(a, X, &n)) cc_die("matrix powers need an integer exponent");
+    if (cc_rows(a, B) != cc_cols(a, B)) cc_die_shapes("power of a non-square matrix", a, B, B);
+    if (n == 0) return cc_push_identity(a, cc_rows(a, B));
+    if (n < 0) {
+        B = cc_inverse(a, B);
+        if (B == INVALID_INDEX) cc_die("negative power of a singular matrix");
+        n = -n;
+    }
+    ExprIndex result = INVALID_INDEX, base = B;
+    while (n > 0) { // binary powering
+        if (n & 1) result = result == INVALID_INDEX ? base : cc_mat_mul2(a, result, base);
+        n >>= 1;
+        if (n) base = cc_mat_mul2(a, base, base);
+    }
+    return result;
+}
+
+static uint32_t cc_popcount(size_t x) {
+    uint32_t c = 0;
+    for (; x; x &= x - 1) c++;
+    return c;
+}
+
+// Determinant of a square matrix with expanded entries, by Laplace expansion
+// with every minor cached by its column set: D(S) is the determinant of the
+// last |S| rows restricted to the columns in S. Division-free, O(n 2^n) steps,
+// and the result is expanded.
+static ExprIndex cc_det(ExprArena* a, ExprIndex E) {
+    size_t mark = expr_mark(a);
+    uint32_t n = cc_rows(a, E);
+    if (n > 24) cc_die("determinant: matrix too large");
+    ExprIndex* ent = cc_entries(a, E);
+    size_t N = (size_t)1 << n;
+    ExprIndex* D = (ExprIndex*)cc_alloc(N, sizeof(ExprIndex));
+    ExprIndex* terms = (ExprIndex*)cc_alloc(n, sizeof(ExprIndex));
+    D[0] = cc_push_num_si(a, 1, 1);
+    for (size_t S = 1; S < N; S++) {
+        size_t m = expr_mark(a);
+        uint32_t row = n - cc_popcount(S), nt = 0, pos = 0;
+        for (uint32_t j = 0; j < n; j++) {
+            if (!((S >> j) & 1)) continue;
+            ExprIndex x = ent[(size_t)row * n + j], sub = D[S ^ ((size_t)1 << j)];
+            if (!cc_is_num_si(a, x, 0) && !cc_is_num_si(a, sub, 0)) {
+                ExprIndex fs[3];
+                size_t nf = 0;
+                if (pos & 1) fs[nf++] = cc_push_num_si(a, -1, 1);
+                fs[nf++] = x;
+                fs[nf++] = sub;
+                terms[nt++] = cc_expand_product(a, fs, nf);
+            }
+            pos++;
+        }
+        D[S] = expr_keep(a, m, nt ? cc_canon_add(a, terms, nt) : cc_push_num_si(a, 0, 1));
+    }
+    ExprIndex r = D[N - 1];
+    free(ent);
+    free(D);
+    free(terms);
+    return expr_keep(a, mark, r);
+}
+
+// Inverse as adjugate / determinant; INVALID_INDEX when the determinant is 0.
+static ExprIndex cc_inverse(ExprArena* a, ExprIndex M) {
+    size_t mark = expr_mark(a);
+    uint32_t n = cc_rows(a, M);
+    if (n != cc_cols(a, M)) cc_die_shapes("inverse of a non-square matrix", a, M, M);
+    ExprIndex E = cc_expand(a, M);
+    ExprIndex d = cc_det(a, E);
+    if (cc_is_num_si(a, d, 0)) {
+        expr_reset(a, mark);
+        return INVALID_INDEX;
+    }
+    ExprIndex dinv = cc_simplify_pow(a, d, cc_push_num_si(a, -1, 1));
+    ExprIndex* ent = cc_entries(a, E);
+    for (uint32_t i = 0; i < n; i++) {
+        for (uint32_t j = 0; j < n; j++) {
+            // (M^-1)_ij = (-1)^(i+j) * minor_ji / det
+            size_t m = expr_mark(a);
+            ExprIndex minor = cc_push_num_si(a, 1, 1);
+            if (n > 1) {
+                for (uint32_t r = 0; r < n; r++)
+                    for (uint32_t c = 0; c < n; c++)
+                        if (r != j && c != i) expr_copy(a, ent[(size_t)r * n + c]);
+                minor = cc_det(a, cc_push_node(a, EXPR_MATRIX, CC_MAT_CTX(n - 1, n - 1)));
+            }
+            ExprIndex fs[3];
+            size_t nf = 0;
+            if ((i + j) & 1) fs[nf++] = cc_push_num_si(a, -1, 1);
+            fs[nf++] = minor;
+            fs[nf++] = dinv;
+            expr_keep(a, m, cc_canon_mul(a, fs, nf));
+        }
+    }
+    free(ent);
+    return expr_keep(a, mark, cc_push_node(a, EXPR_MATRIX, CC_MAT_CTX(n, n)));
+}
+
+// Simplify an argument that must be matrix-valued.
+static ExprIndex cc_matrix_arg(ExprArena* a, ExprIndex M, const char* who) {
+    ExprIndex s = cc_simplify(a, M);
+    if (!cc_is(a, s, EXPR_MATRIX)) {
+        fprintf(stderr, "cymcalc: %s: expected a matrix\n", who);
+        exit(1);
+    }
+    return s;
+}
+
+static void cc_require_square(const ExprArena* a, ExprIndex M, const char* who) {
+    if (cc_rows(a, M) != cc_cols(a, M)) {
+        fprintf(stderr, "cymcalc: %s: expected a square matrix, got %ux%u\n", who, cc_rows(a, M), cc_cols(a, M));
+        exit(1);
+    }
+}
+
+static uint32_t cc_vector_len(const ExprArena* a, ExprIndex v, const char* who) {
+    if (cc_rows(a, v) != 1 && cc_cols(a, v) != 1) {
+        fprintf(stderr, "cymcalc: %s: expected a vector, got %ux%u\n", who, cc_rows(a, v), cc_cols(a, v));
+        exit(1);
+    }
+    return cc_rows(a, v) * cc_cols(a, v);
+}
+
+// Names of the variables in a symbol or a vector of symbols (simplified).
+// The strings belong to the arena; release the array with free().
+static const char** cc_var_names(const ExprArena* a, ExprIndex X, uint32_t* n, const char* who) {
+    ExprIndex* ent = NULL;
+    ExprIndex single = X;
+    if (cc_is(a, X, EXPR_MATRIX)) {
+        *n = cc_vector_len(a, X, who);
+        ent = cc_entries(a, X);
+    } else {
+        *n = 1;
+    }
+    const char** names = (const char**)cc_alloc(*n, sizeof(char*));
+    for (uint32_t k = 0; k < *n; k++) {
+        ExprIndex v = ent ? ent[k] : single;
+        if (!cc_is(a, v, EXPR_SYMBOL)) {
+            fprintf(stderr, "cymcalc: %s: variables must be symbols\n", who);
+            exit(1);
+        }
+        names[k] = cc_sym(a, v);
+    }
+    free(ent);
+    return names;
+}
+
+// Matrix of d f_i / d x_j for a simplified scalar or vector f.
+static ExprIndex cc_jacobian(ExprArena* a, ExprIndex F, const char** names, uint32_t n, bool column) {
+    uint32_t m = 1;
+    ExprIndex* fe = NULL;
+    if (cc_is(a, F, EXPR_MATRIX)) {
+        m = cc_vector_len(a, F, "expr_jacobian");
+        fe = cc_entries(a, F);
+    }
+    for (uint32_t i = 0; i < m; i++) {
+        for (uint32_t j = 0; j < n; j++) {
+            size_t mark = expr_mark(a);
+            expr_copy(a, fe ? fe[i] : F);
+            ExprIndex d = cc_push_node(a, EXPR_DIFF, cc_new_sym(a, names[j]));
+            expr_keep(a, mark, cc_simplify(a, d)); // stays d/dx(...) if no rule applies
+        }
+    }
+    free(fe);
+    return cc_push_node(a, EXPR_MATRIX, column ? CC_MAT_CTX(n * m, 1) : CC_MAT_CTX(m, n));
+}
+
+//-----------------------------------------------
+// Public matrix API
+//-----------------------------------------------
+
+ExprIndex expr_matrix(ExprArena* a, uint32_t rows, uint32_t cols) {
+    if (rows == 0 || cols == 0 || rows > 0xFFFFu || cols > 0xFFFFu)
+        cc_die("expr_matrix: rows and cols must be in 1..65535");
+    uint32_t n = rows * cols;
+    size_t top = a->used;
+    for (uint32_t k = 0; k < n; k++) {
+        if (top == 0) {
+            fprintf(stderr, "expr_matrix: expected %u entries on the stack\n", n);
+            exit(1);
+        }
+        if (cc_is(a, top - 1, EXPR_MATRIX)) cc_die("expr_matrix: matrix entries must be scalars");
+        top = expr_start(a, top - 1);
+    }
+    return cc_push_node(a, EXPR_MATRIX, CC_MAT_CTX(rows, cols));
+}
+
+ExprIndex expr_vector(ExprArena* a, uint32_t n) {
+    return expr_matrix(a, n, 1);
+}
+
+ExprIndex expr_identity(ExprArena* a, uint32_t n) {
+    if (n == 0 || n > 0xFFFFu) cc_die("expr_identity: size must be in 1..65535");
+    return cc_push_identity(a, n);
+}
+
+bool expr_is_matrix(const ExprArena* a, ExprIndex e) {
+    return e != INVALID_INDEX && e < a->used && cc_is(a, e, EXPR_MATRIX);
+}
+
+uint32_t expr_mat_rows(const ExprArena* a, ExprIndex m) {
+    if (!expr_is_matrix(a, m)) cc_die("expr_mat_rows: not a matrix");
+    return cc_rows(a, m);
+}
+
+uint32_t expr_mat_cols(const ExprArena* a, ExprIndex m) {
+    if (!expr_is_matrix(a, m)) cc_die("expr_mat_cols: not a matrix");
+    return cc_cols(a, m);
+}
+
+ExprIndex expr_mat_entry(const ExprArena* a, ExprIndex m, uint32_t i, uint32_t j) {
+    if (!expr_is_matrix(a, m)) cc_die("expr_mat_entry: not a matrix");
+    if (i >= cc_rows(a, m) || j >= cc_cols(a, m)) cc_die("expr_mat_entry: index out of range");
+    return expr_child(a, m, i * cc_cols(a, m) + j);
+}
+
+ExprIndex expr_transpose(ExprArena* a, ExprIndex M) {
+    if (M == INVALID_INDEX) return INVALID_INDEX;
+    size_t mark = expr_mark(a);
+    ExprIndex s = cc_matrix_arg(a, M, "expr_transpose");
+    uint32_t r = cc_rows(a, s), c = cc_cols(a, s);
+    ExprIndex* ent = cc_entries(a, s);
+    for (uint32_t j = 0; j < c; j++)
+        for (uint32_t i = 0; i < r; i++) expr_copy(a, ent[(size_t)i * c + j]);
+    free(ent);
+    return cc_finish(a, mark, cc_push_node(a, EXPR_MATRIX, CC_MAT_CTX(c, r)));
+}
+
+ExprIndex expr_trace(ExprArena* a, ExprIndex M) {
+    if (M == INVALID_INDEX) return INVALID_INDEX;
+    size_t mark = expr_mark(a);
+    ExprIndex s = cc_matrix_arg(a, M, "expr_trace");
+    cc_require_square(a, s, "expr_trace");
+    uint32_t n = cc_rows(a, s);
+    ExprIndex* ent = cc_entries(a, s);
+    ExprIndex* diag = (ExprIndex*)cc_alloc(n, sizeof(ExprIndex));
+    for (uint32_t i = 0; i < n; i++) diag[i] = ent[(size_t)i * n + i];
+    ExprIndex r = cc_canon_add(a, diag, n);
+    free(ent);
+    free(diag);
+    return cc_finish(a, mark, r);
+}
+
+ExprIndex expr_det(ExprArena* a, ExprIndex M) {
+    if (M == INVALID_INDEX) return INVALID_INDEX;
+    size_t mark = expr_mark(a);
+    ExprIndex s = cc_matrix_arg(a, M, "expr_det");
+    cc_require_square(a, s, "expr_det");
+    return cc_finish(a, mark, cc_det(a, cc_expand(a, s)));
+}
+
+ExprIndex expr_inverse(ExprArena* a, ExprIndex M) {
+    if (M == INVALID_INDEX) return INVALID_INDEX;
+    size_t mark = expr_mark(a);
+    ExprIndex s = cc_matrix_arg(a, M, "expr_inverse");
+    cc_require_square(a, s, "expr_inverse");
+    return cc_finish(a, mark, cc_inverse(a, s));
+}
+
+ExprIndex expr_charpoly(ExprArena* a, ExprIndex M, const char* var) {
+    if (M == INVALID_INDEX) return INVALID_INDEX;
+    size_t mark = expr_mark(a);
+    ExprIndex s = cc_matrix_arg(a, M, "expr_charpoly");
+    cc_require_square(a, s, "expr_charpoly");
+    uint32_t n = cc_rows(a, s);
+    ExprIndex* ent = cc_entries(a, s);
+    for (uint32_t i = 0; i < n; i++) {
+        for (uint32_t j = 0; j < n; j++) { // var * I - M
+            size_t m = expr_mark(a);
+            ExprIndex pair[2];
+            pair[0] = cc_push_num_si(a, -1, 1);
+            pair[1] = ent[(size_t)i * n + j];
+            ExprIndex neg = cc_canon_mul(a, pair, 2);
+            if (i == j) {
+                pair[0] = expr_symbol(a, var);
+                pair[1] = neg;
+                neg = cc_canon_add(a, pair, 2);
+            }
+            expr_keep(a, m, neg);
+        }
+    }
+    free(ent);
+    ExprIndex L = cc_push_node(a, EXPR_MATRIX, CC_MAT_CTX(n, n));
+    return cc_finish(a, mark, cc_det(a, cc_expand(a, L)));
+}
+
+ExprIndex expr_dot(ExprArena* a, ExprIndex u, ExprIndex v) {
+    if (u == INVALID_INDEX || v == INVALID_INDEX) return INVALID_INDEX;
+    size_t mark = expr_mark(a);
+    ExprIndex su = cc_matrix_arg(a, u, "expr_dot");
+    ExprIndex sv = cc_matrix_arg(a, v, "expr_dot");
+    uint32_t n = cc_vector_len(a, su, "expr_dot");
+    if (cc_vector_len(a, sv, "expr_dot") != n) cc_die_shapes("expr_dot: length mismatch", a, su, sv);
+    ExprIndex* eu = cc_entries(a, su);
+    ExprIndex* ev = cc_entries(a, sv);
+    ExprIndex* terms = (ExprIndex*)cc_alloc(n, sizeof(ExprIndex));
+    for (uint32_t k = 0; k < n; k++) {
+        ExprIndex pair[2];
+        pair[0] = eu[k];
+        pair[1] = ev[k];
+        terms[k] = cc_canon_mul(a, pair, 2);
+    }
+    ExprIndex r = cc_canon_add(a, terms, n);
+    free(eu);
+    free(ev);
+    free(terms);
+    return cc_finish(a, mark, r);
+}
+
+ExprIndex expr_cross(ExprArena* a, ExprIndex u, ExprIndex v) {
+    if (u == INVALID_INDEX || v == INVALID_INDEX) return INVALID_INDEX;
+    size_t mark = expr_mark(a);
+    ExprIndex su = cc_matrix_arg(a, u, "expr_cross");
+    ExprIndex sv = cc_matrix_arg(a, v, "expr_cross");
+    if (cc_vector_len(a, su, "expr_cross") != 3 || cc_vector_len(a, sv, "expr_cross") != 3)
+        cc_die_shapes("expr_cross: expected 3-vectors", a, su, sv);
+    ExprIndex* eu = cc_entries(a, su);
+    ExprIndex* ev = cc_entries(a, sv);
+    for (uint32_t k = 0; k < 3; k++) { // (u x v)_k = u_i v_j - u_j v_i
+        uint32_t i = (k + 1) % 3, j = (k + 2) % 3;
+        size_t m = expr_mark(a);
+        ExprIndex p[3], terms[2];
+        p[0] = eu[i];
+        p[1] = ev[j];
+        terms[0] = cc_canon_mul(a, p, 2);
+        p[0] = cc_push_num_si(a, -1, 1);
+        p[1] = eu[j];
+        p[2] = ev[i];
+        terms[1] = cc_canon_mul(a, p, 3);
+        expr_keep(a, m, cc_canon_add(a, terms, 2));
+    }
+    free(eu);
+    free(ev);
+    return cc_finish(a, mark, cc_push_node(a, EXPR_MATRIX, cc_node(a, su)->ctx));
+}
+
+ExprIndex expr_jacobian(ExprArena* a, ExprIndex f, ExprIndex vars) {
+    if (f == INVALID_INDEX || vars == INVALID_INDEX) return INVALID_INDEX;
+    size_t mark = expr_mark(a);
+    ExprIndex sf = cc_simplify(a, f);
+    uint32_t n;
+    const char** names = cc_var_names(a, cc_simplify(a, vars), &n, "expr_jacobian");
+    ExprIndex r = cc_jacobian(a, sf, names, n, false);
+    free((void*)names);
+    return cc_finish(a, mark, r);
+}
+
+ExprIndex expr_gradient(ExprArena* a, ExprIndex f, ExprIndex vars) {
+    if (f == INVALID_INDEX || vars == INVALID_INDEX) return INVALID_INDEX;
+    size_t mark = expr_mark(a);
+    ExprIndex sf = cc_simplify(a, f);
+    if (cc_is(a, sf, EXPR_MATRIX)) cc_die("expr_gradient: expected a scalar function");
+    uint32_t n;
+    const char** names = cc_var_names(a, cc_simplify(a, vars), &n, "expr_gradient");
+    ExprIndex r = cc_jacobian(a, sf, names, n, true);
+    free((void*)names);
+    return cc_finish(a, mark, r);
+}
+
+ExprIndex expr_hessian(ExprArena* a, ExprIndex f, ExprIndex vars) {
+    if (f == INVALID_INDEX || vars == INVALID_INDEX) return INVALID_INDEX;
+    size_t mark = expr_mark(a);
+    ExprIndex sf = cc_simplify(a, f);
+    if (cc_is(a, sf, EXPR_MATRIX)) cc_die("expr_hessian: expected a scalar function");
+    uint32_t n;
+    const char** names = cc_var_names(a, cc_simplify(a, vars), &n, "expr_hessian");
+    ExprIndex g = cc_jacobian(a, sf, names, n, true);
+    ExprIndex r = cc_jacobian(a, g, names, n, false);
+    free((void*)names);
+    return cc_finish(a, mark, r);
+}
+
+void expr_eval_numeric_matrix(const ExprArena* a, ExprIndex M, double* out) {
+    if (!expr_is_matrix(a, M)) cc_die("expr_eval_numeric_matrix: not a matrix (simplify first?)");
+    ExprIndex* ent = cc_entries(a, M);
+    uint32_t n = expr_arity(a, M);
+    for (uint32_t k = 0; k < n; k++) out[k] = expr_eval_numeric(a, ent[k]);
+    free(ent);
 }
 
 #endif // CYMCALC_IMPLEMENTATION

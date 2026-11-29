@@ -48,6 +48,6 @@ int main() {
     expr_print(&a,g_val);
     printf("= %f \n", expr_eval_numeric(&a,g_val));
 
-    expr_arena_clear(&a);
+    expr_arena_destroy(&a);
     return 0;
 }
