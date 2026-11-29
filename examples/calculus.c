@@ -30,15 +30,19 @@ int main() {
     printf(" Example: Symbolic differentiation and integration\n");
     printf("----------------------------------------------------\n");
     {
-        ExprIndex x = expr_symbol(&a,"x");
-        ExprIndex x3 = expr_pow(&a, x, expr_number(&a,"3"));
-        ExprIndex sinx = expr_func(&a, FUNC_SIN, x);
-        ExprIndex f = expr_add(&a, x3, sinx);
+        // f(x) = x^3 + sin(x), pushed in postfix order
+        expr_symbol(&a, "x");
+        expr_number(&a, "3");
+        expr_pow(&a);
+        expr_symbol(&a, "x");
+        expr_func(&a, FUNC_SIN);
+        ExprIndex f = expr_add(&a, 2);
 
         printf("f(x) = ");
         expr_print(&a, f);
         printf("\n");
-        ExprIndex df = expr_diff(&a, f, "x");  
+        expr_copy(&a, f);                      // operators consume their operand,
+        ExprIndex df = expr_diff(&a, "x");     // so wrap a copy and keep f intact
         ExprIndex df_sim = expr_simplify(&a, df); 
 
         printf("f'(x) = ");
@@ -48,7 +52,8 @@ int main() {
         printf("\n");
         
         
-        ExprIndex Sf = expr_int(&a,f, "x"); 
+        expr_copy(&a, f);
+        ExprIndex Sf = expr_int(&a, "x");
         ExprIndex Sf_sim = expr_simplify(&a,Sf); 
         
         printf("∫f(x)dx = ");
@@ -57,7 +62,8 @@ int main() {
         expr_print(&a, Sf_sim);
         printf("\n");
 
-        ExprIndex Sdf = expr_int(&a,df, "x"); 
+        expr_copy(&a, df);
+        ExprIndex Sdf = expr_int(&a, "x");
         ExprIndex Sdf_sim = expr_simplify(&a,Sdf);   
         expr_print(&a,Sdf);
         printf(" = ");
@@ -70,23 +76,28 @@ int main() {
     printf(" Nested expressions\n");
     printf("--------------------------------------------\n");
     {
-        ExprIndex x = expr_symbol(&a,"x");
-        ExprIndex x2 = expr_pow(&a, x, expr_number(&a,"2"));
-        ExprIndex exp_x2 = expr_func(&a, FUNC_EXP, x2);
-        ExprIndex sinx = expr_func(&a, FUNC_SIN, x);
-        ExprIndex h = expr_mul(&a, sinx, exp_x2);
+        // h(x) = sin(x) * exp(x^2)
+        expr_symbol(&a, "x");
+        expr_func(&a, FUNC_SIN);
+        expr_symbol(&a, "x");
+        expr_number(&a, "2");
+        expr_pow(&a);
+        expr_func(&a, FUNC_EXP);
+        ExprIndex h = expr_mul(&a, 2);
 
         printf("h(x) = ");
         expr_print(&a, h);
         printf("\n");
 
-        ExprIndex dh = expr_simplify(&a,expr_diff(&a,h, "x"));
+        expr_copy(&a, h);
+        ExprIndex dh = expr_simplify(&a, expr_diff(&a, "x"));
         
         printf("h'(x) = ");
         expr_print(&a, dh);
         printf("\n");
 
-        ExprIndex Sh = expr_simplify(&a,expr_int(&a,h, "x"));         
+        expr_copy(&a, h);
+        ExprIndex Sh = expr_simplify(&a, expr_int(&a, "x"));
 
         printf("∫h(x)dx = ");
         expr_print(&a, Sh);
@@ -96,5 +107,6 @@ int main() {
 
     }
 
+    expr_arena_clear(&a);
     return 0;
 }

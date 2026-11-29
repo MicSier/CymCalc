@@ -1,0 +1,216 @@
+#include <stdio.h>
+#include <stdlib.h>
+#define CYMCALC_IMPLEMENTATION
+
+#ifdef _WIN32
+#include <windows.h>
+#include "..\cymcalc.h"
+#else
+#include "../cymcalc.h"
+#endif
+
+void setup_utf8_console() {
+#ifdef _WIN32
+    SetConsoleOutputCP(CP_UTF8);
+#endif
+}
+
+static void show(ExprArena* a, const char* label, ExprIndex e) {
+    printf("%s = ", label);
+    expr_print(a, e);
+    printf("\n");
+}
+
+// Operations must push exactly their result: nothing left behind, nothing consumed.
+static void check_clean(ExprArena* a, const char* op, size_t before, ExprIndex r) {
+    size_t grew = a->used - before;
+    size_t size = (r == INVALID_INDEX) ? 0 : expr_size(a, r);
+    printf("  %s: pushed %zu nodes, result has %zu, result on top: %s\n",
+           op, grew, size, (r == INVALID_INDEX || r == a->used - 1) ? "yes" : "NO");
+}
+
+static ExprArena a;  // ~0.5 MB, keep it off the call stack
+
+int main() {
+
+    setup_utf8_console();
+    expr_arena_init(&a);
+
+    printf("----------------------------------------------------\n");
+    printf(" Example: Postfix layout\n");
+    printf("----------------------------------------------------\n");
+    {
+        expr_symbol(&a, "x");
+        expr_number(&a, "3");
+        expr_pow(&a);
+        expr_symbol(&a, "x");
+        expr_func(&a, FUNC_SIN);
+        ExprIndex f = expr_add(&a, 2);
+        show(&a, "f", f);
+        expr_print_stack(&a);
+        printf("root %zu spans [%zu, %zu], operands at %zu and %zu\n",
+               f, expr_start(&a, f), f, expr_child(&a, f, 0), expr_child(&a, f, 1));
+        expr_print_tree(&a, f);
+        expr_arena_clear(&a);
+    }
+
+    printf("----------------------------------------------------\n");
+    printf(" Example: n-ary nodes\n");
+    printf("----------------------------------------------------\n");
+    {
+        // 1/2 + 1/3 + 1/6 + 1/4
+        expr_number(&a, "1/2");
+        expr_number(&a, "1/3");
+        expr_number(&a, "1/6");
+        expr_number(&a, "1/4");
+        ExprIndex s = expr_add(&a, 4);
+        show(&a, "s", s);
+        size_t before = a.used;
+        ExprIndex ss = expr_simplify(&a, s);
+        show(&a, "simplify(s)", ss);
+        check_clean(&a, "simplify", before, ss);
+
+        // 2 * x * 3
+        expr_number(&a, "2");
+        expr_symbol(&a, "x");
+        expr_number(&a, "3");
+        ExprIndex p = expr_mul(&a, 3);
+        show(&a, "p", p);
+        before = a.used;
+        ExprIndex ps = expr_simplify(&a, p);
+        show(&a, "simplify(p)", ps);
+        check_clean(&a, "simplify", before, ps);
+
+        // eval of an n-ary expression after substitution: x + 2*x + 3 at x = 1/2
+        expr_symbol(&a, "x");
+        expr_number(&a, "2");
+        expr_symbol(&a, "x");
+        expr_mul(&a, 2);
+        expr_number(&a, "3");
+        ExprIndex q = expr_add(&a, 3);
+        show(&a, "q", q);
+        ExprIndex q_half = expr_substitute(&a, q, "x", "1/2");
+        show(&a, "q(1/2)", q_half);
+        printf("q(1/2) ~ %f\n", expr_eval_numeric(&a, q_half));
+
+        // empty sum and product
+        ExprIndex e0 = expr_add(&a, 0);
+        ExprIndex e1 = expr_mul(&a, 0);
+        printf("empty sum = %f, empty product = %f\n",
+               expr_eval_numeric(&a, e0), expr_eval_numeric(&a, e1));
+        expr_arena_clear(&a);
+    }
+
+    printf("----------------------------------------------------\n");
+    printf(" Example: copy, equality, marks\n");
+    printf("----------------------------------------------------\n");
+    {
+        expr_symbol(&a, "x");
+        expr_number(&a, "2");
+        expr_pow(&a);
+        ExprIndex g = expr_func(&a, FUNC_EXP);
+        ExprIndex g2 = expr_copy(&a, g);
+        printf("copy equal: %s, same index: %s\n",
+               expr_equal(&a, g, g2) ? "TRUE" : "FALSE", g == g2 ? "TRUE" : "FALSE");
+
+        expr_symbol(&a, "x");
+        expr_number(&a, "3");
+        expr_pow(&a);
+        ExprIndex g3 = expr_func(&a, FUNC_EXP);
+        printf("exp(x^2) == exp(x^3): %s\n", expr_equal(&a, g, g3) ? "TRUE" : "FALSE");
+
+        // Scratch work above a mark, keeping only the answer.
+        size_t mark = expr_mark(&a);
+        expr_number(&a, "100");  // scratch
+        expr_symbol(&a, "y");    // scratch
+        expr_copy(&a, g);
+        ExprIndex dg = expr_diff(&a, "x");
+        ExprIndex kept = expr_keep(&a, mark, expr_simplify(&a, dg));
+        show(&a, "kept", kept);
+        printf("  kept starts at mark: %s, stack size now %zu\n",
+               expr_start(&a, kept) == mark ? "yes" : "NO", a.used);
+
+        expr_reset(&a, mark);
+        printf("  after reset: stack size %zu, numbers %zu, names %zu\n",
+               a.used, a.nums.used, a.syms.used);
+        expr_arena_clear(&a);
+    }
+
+    printf("----------------------------------------------------\n");
+    printf(" Example: Derived constructors\n");
+    printf("----------------------------------------------------\n");
+    {
+        expr_symbol(&a, "x");
+        expr_number(&a, "3");
+        ExprIndex d = expr_sub(&a);
+        show(&a, "x - 3", d);
+        show(&a, "  simplified", expr_simplify(&a, d));
+
+        expr_symbol(&a, "x");
+        expr_number(&a, "4");
+        ExprIndex q = expr_div(&a);
+        show(&a, "x / 4", q);
+        show(&a, "  simplified", expr_simplify(&a, q));
+
+        expr_number(&a, "2/3");
+        ExprIndex n = expr_neg(&a);
+        show(&a, "-(2/3)", n);
+        show(&a, "  simplified", expr_simplify(&a, n));
+        expr_arena_clear(&a);
+    }
+
+    printf("----------------------------------------------------\n");
+    printf(" Example: Calculus on the stack\n");
+    printf("----------------------------------------------------\n");
+    {
+        // generalized product rule: d/dx (x * sin(x) * exp(x))
+        expr_symbol(&a, "x");
+        expr_symbol(&a, "x");
+        expr_func(&a, FUNC_SIN);
+        expr_symbol(&a, "x");
+        expr_func(&a, FUNC_EXP);
+        ExprIndex p = expr_mul(&a, 3);
+        show(&a, "p", p);
+        size_t before = a.used;
+        ExprIndex dp = expr_differentiate(&a, p, "x");
+        show(&a, "p'", dp);
+        check_clean(&a, "differentiate", before, dp);
+        show(&a, "p' simplified", expr_simplify(&a, dp));
+
+        // leading constant pulled out of an n-ary product: ∫ 1/2 * 4 * x^2 dx
+        expr_number(&a, "1/2");
+        expr_number(&a, "4");
+        expr_symbol(&a, "x");
+        expr_number(&a, "2");
+        expr_pow(&a);
+        ExprIndex k = expr_mul(&a, 3);
+        before = a.used;
+        ExprIndex Sk = expr_integrate(&a, k, "x");
+        show(&a, "∫k dx", Sk);
+        check_clean(&a, "integrate", before, Sk);
+        show(&a, "  simplified", expr_simplify(&a, Sk));
+
+        // ∫ x^-1 dx and ∫ log(x) dx
+        expr_symbol(&a, "x");
+        expr_number(&a, "-1");
+        expr_pow(&a);
+        ExprIndex r = expr_int(&a, "x");
+        show(&a, "∫x^-1 dx", expr_simplify(&a, r));
+        expr_symbol(&a, "x");
+        expr_func(&a, FUNC_LOG);
+        ExprIndex l = expr_int(&a, "x");
+        show(&a, "∫log(x) dx", expr_simplify(&a, l));
+
+        // a failed operation leaves the stack untouched
+        expr_symbol(&a, "x");
+        expr_symbol(&a, "x");
+        ExprIndex xx = expr_pow(&a);
+        before = a.used;
+        ExprIndex bad = expr_differentiate(&a, xx, "x");
+        printf("d/dx x^x: %s\n", bad == INVALID_INDEX ? "not supported" : "supported");
+        check_clean(&a, "failed differentiate", before, bad);
+    }
+
+    expr_arena_clear(&a);
+    return 0;
+}

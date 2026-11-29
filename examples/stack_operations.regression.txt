@@ -1,0 +1,61 @@
+----------------------------------------------------
+ Example: Postfix layout
+----------------------------------------------------
+f = ((x ^ 3) + sin(x))
+   0: SYMBOL: x
+   1: NUMBER: 3
+   2: POW
+   3: SYMBOL: x
+   4: FUNC: sin
+   5: ADD/2
+root 5 spans [0, 5], operands at 2 and 4
+ADD/2
+    ├── POW
+        ├── SYMBOL: x
+        └── NUMBER: 3
+    └── FUNC: sin
+        └── SYMBOL: x
+----------------------------------------------------
+ Example: n-ary nodes
+----------------------------------------------------
+s = (1/2 + 1/3 + 1/6 + 1/4)
+simplify(s) = 5/4
+  simplify: pushed 1 nodes, result has 1, result on top: yes
+p = (2 * x * 3)
+simplify(p) = (6 * x)
+  simplify: pushed 3 nodes, result has 3, result on top: yes
+q = (x + (2 * x) + 3)
+q(1/2) = (1/2 + (2 * 1/2) + 3)
+q(1/2) ~ 4.500000
+empty sum = 0.000000, empty product = 1.000000
+----------------------------------------------------
+ Example: copy, equality, marks
+----------------------------------------------------
+copy equal: TRUE, same index: FALSE
+exp(x^2) == exp(x^3): FALSE
+kept = (exp((x ^ 2)) * (2 * x))
+  kept starts at mark: yes, stack size now 20
+  after reset: stack size 12, numbers 3, names 3
+----------------------------------------------------
+ Example: Derived constructors
+----------------------------------------------------
+x - 3 = (x + (3 * -1))
+  simplified = (-3 + x)
+x / 4 = (x * (4 ^ -1))
+  simplified = (1/4 * x)
+-(2/3) = (2/3 * -1)
+  simplified = -2/3
+----------------------------------------------------
+ Example: Calculus on the stack
+----------------------------------------------------
+p = (x * sin(x) * exp(x))
+p' = ((1 * sin(x) * exp(x)) + (x * (cos(x) * 1) * exp(x)) + (x * sin(x) * (exp(x) * 1)))
+  differentiate: pushed 23 nodes, result has 23, result on top: yes
+p' simplified = (((sin(x) + (x * cos(x))) + (x * sin(x))) * exp(x))
+∫k dx = (1/2 * (4 * (1/3 * (x ^ 3))))
+  integrate: pushed 9 nodes, result has 9, result on top: yes
+  simplified = (2/3 * (x ^ 3))
+∫x^-1 dx = log(x)
+∫log(x) dx = ((x * log(x)) + (-1 * x))
+d/dx x^x: not supported
+  failed differentiate: pushed 0 nodes, result has 0, result on top: yes

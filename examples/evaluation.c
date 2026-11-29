@@ -30,11 +30,13 @@ int main() {
     printf(" Example: Evaluation\n");
     printf("--------------------------------------------\n");
 
-    ExprIndex y = expr_symbol(&a,"y");
-    ExprIndex three_half = expr_number(&a,"3/2");
-    ExprIndex term1 = expr_mul(&a,three_half, y);
-    ExprIndex logy = expr_func(&a,FUNC_LOG, y);
-    ExprIndex g = expr_add(&a,term1, logy);
+    // g(y) = 3/2 * y + log(y), pushed in postfix order
+    expr_number(&a, "3/2");
+    expr_symbol(&a, "y");
+    expr_mul(&a, 2);
+    expr_symbol(&a, "y");
+    expr_func(&a, FUNC_LOG);
+    ExprIndex g = expr_add(&a, 2);
 
     printf("g(y) = ");
     expr_print(&a,g);
@@ -46,5 +48,6 @@ int main() {
     expr_print(&a,g_val);
     printf("= %f \n", expr_eval_numeric(&a,g_val));
 
+    expr_arena_clear(&a);
     return 0;
 }

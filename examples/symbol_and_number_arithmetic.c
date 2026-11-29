@@ -25,7 +25,11 @@ int main() {
     printf(" Example: Number and symbol arithmetic\n");
     printf("----------------------------------------------------\n");
     {
-        ExprIndex m = expr_mul(&a, expr_add(&a, expr_symbol(&a,"x"), expr_number(&a,"-7/20")), expr_number(&a,"5"));
+        expr_symbol(&a, "x");
+        expr_number(&a, "-7/20");
+        expr_add(&a, 2);
+        expr_number(&a, "5");
+        ExprIndex m = expr_mul(&a, 2);                       // ((x + -7/20) * 5)
         expr_print(&a, m);
         printf(" = ");
 
@@ -34,7 +38,11 @@ int main() {
         printf("\n");
     }
     {
-        ExprIndex m = expr_mul(&a, expr_mul(&a, expr_symbol(&a,"x"), expr_number(&a,"-7/20")), expr_number(&a,"5"));
+        expr_symbol(&a, "x");
+        expr_number(&a, "-7/20");
+        expr_mul(&a, 2);
+        expr_number(&a, "5");
+        ExprIndex m = expr_mul(&a, 2);                       // ((x * -7/20) * 5)
         expr_print(&a, m);
         printf(" = ");
         ExprIndex ms = expr_simplify(&a, m);
@@ -42,5 +50,6 @@ int main() {
         printf("\n");
     }
 
+    expr_arena_clear(&a);
     return 0;
 }
