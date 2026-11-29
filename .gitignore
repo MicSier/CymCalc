@@ -13,3 +13,5 @@ directory of shame/
 build.bat
 #
 examples/*.output.*
+# ctags
+tags
