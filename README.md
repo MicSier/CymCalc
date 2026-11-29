@@ -8,9 +8,55 @@ Just include in your source file like this:
 #include "cymcalc.h"
 ```
 
-since this depends on GMP you will need to include and link with it. For example you can build examples.c with gcc like this:
+since this depends on GMP you will need to include and link with it. For example you can build an example with gcc like this:
 ```sh
-gcc examples.c -I <insert-path-to-GMP>\include -L<insert-path-to-GMP>\lib -lgmp -static
+gcc examples/calculus.c -lgmp -lm                                                   # Linux (libgmp-dev)
+gcc examples/calculus.c -I <insert-path-to-GMP>\include -L<insert-path-to-GMP>\lib -lgmp -static   # Windows
 ```
 
-now I have also added building and regression testing using nob.h. To use one will need to switch gcc to prefered C compiler and change paths to GMP in nob.c. Test uses fc so as is it will only work on Windows.
+Building and regression testing use nob.h. Switch gcc to your preferred C compiler and adjust the GMP paths in nob.c if needed, then:
+```sh
+gcc nob.c -o nob.a
+./nob.a build    # compile examples
+./nob.a run      # run them
+./nob.a test     # compare output against examples/*.regression.txt (diff on Linux, fc on Windows)
+./nob.a record   # re-record the regression baselines
+```
+
+# How it works
+Expressions are not trees of pointers. They live on a stack (`ExprArena`) in postfix, reverse Polish, order: every operator node comes right after its operands. An expression is a contiguous slice of the stack, identified by the index of its root, which is the last node of the slice.
+
+Constructors push. Leaves push one node, and operators consume what is on top of the stack:
+```c
+ExprArena a;                    // ~0.5 MB; make it static or heap-allocated if your stack is small
+expr_arena_init(&a);
+
+expr_symbol(&a, "x");           // [x]
+expr_number(&a, "3");           // [x 3]
+expr_pow(&a);                   // [x 3 ^]              x^3
+expr_symbol(&a, "x");           // [x 3 ^ x]
+expr_func(&a, FUNC_SIN);        // [x 3 ^ x sin]
+ExprIndex f = expr_add(&a, 2);  // [x 3 ^ x sin +]      x^3 + sin(x)
+```
+`expr_add` and `expr_mul` take an arity, so `expr_add(&a, 4)` sums the four expressions on top. `expr_sub`, `expr_div` and `expr_neg` are shorthands built from add, mul and pow.
+
+Operations read an expression anywhere on the stack and push their result on top. Inputs are never modified, and no scratch nodes are left behind:
+```c
+ExprIndex df = expr_differentiate(&a, f, "x");   // pushes ((3 * (x ^ 2)) + (cos(x) * 1))
+ExprIndex s  = expr_simplify(&a, df);           // pushes ((3 * (x ^ 2)) + cos(x))
+```
+Since operators consume their operands, push a copy when you want to keep an expression around:
+```c
+expr_copy(&a, f);
+ExprIndex Sf = expr_int(&a, "x");               // unevaluated ∫(f)dx, f itself is untouched
+expr_print(&a, expr_simplify(&a, Sf));          // ((1/4 * (x ^ 4)) + (-1 * cos(x)))
+```
+Use marks to throw away work you no longer need:
+```c
+size_t m = expr_mark(&a);
+/* ... */
+ExprIndex r = expr_keep(&a, m, result);         // drop everything above m except result
+expr_reset(&a, m);                              // or drop everything above m
+```
+
+Available operations: `expr_simplify`, `expr_differentiate`, `expr_integrate`, `expr_substitute`, `expr_eval_numeric`, `expr_equal`, `expr_print`, `expr_to_string`, `expr_print_tree` and `expr_print_stack`. `expr_differentiate` and `expr_integrate` return `INVALID_INDEX` and leave the stack unchanged when no rule applies. See `examples/` for more.

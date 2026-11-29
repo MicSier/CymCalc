@@ -27,7 +27,9 @@ int main() {
     printf(" Example: Number arithmetic\n");
     printf("----------------------------------------------------\n");
     {
-        ExprIndex r = expr_add(&a, expr_number(&a,"3"), expr_number(&a,"5"));
+        expr_number(&a, "3");
+        expr_number(&a, "5");
+        ExprIndex r = expr_add(&a, 2);                       // (3 + 5)
         expr_print(&a, r);
         printf(" = ");
         ExprIndex rs = expr_simplify(&a, r);
@@ -35,7 +37,11 @@ int main() {
         printf("\n");
     }
     {
-        ExprIndex t = expr_mul(&a, expr_add(&a, expr_number(&a,"3"), expr_number(&a,"-7/20")), expr_number(&a,"5"));
+        expr_number(&a, "3");
+        expr_number(&a, "-7/20");
+        expr_add(&a, 2);
+        expr_number(&a, "5");
+        ExprIndex t = expr_mul(&a, 2);                       // ((3 + -7/20) * 5)
         expr_print(&a, t);
         printf(" = ");
         ExprIndex ts = expr_simplify(&a, t);
@@ -43,7 +49,11 @@ int main() {
         printf("\n");
     }
     {
-        ExprIndex t = expr_mul(&a, expr_mul(&a, expr_number(&a,"3"), expr_number(&a,"-7/20")), expr_number(&a,"5"));
+        expr_number(&a, "3");
+        expr_number(&a, "-7/20");
+        expr_mul(&a, 2);
+        expr_number(&a, "5");
+        ExprIndex t = expr_mul(&a, 2);                       // ((3 * -7/20) * 5)
         expr_print(&a, t);
         printf(" = ");
         ExprIndex ts = expr_simplify(&a, t);
@@ -51,5 +61,6 @@ int main() {
         printf("\n");
     }
 
+    expr_arena_clear(&a);
     return 0;
 }
