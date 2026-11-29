@@ -994,7 +994,7 @@ ExprIndex expr_differentiate(ExprArena* a, ExprIndex e, const char* var) {
 
 static ExprIndex cc_int_fail(const ExprArena* a, ExprIndex i) {
     fprintf(stderr, "Couldn't resolve integration for expression: ");
-    expr_print(a, i);
+    expr_fprint(stderr, a, i);
     fprintf(stderr, "\n");
     return INVALID_INDEX;
 }
