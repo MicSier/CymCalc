@@ -209,6 +209,124 @@ int main() {
         ExprIndex bad = expr_differentiate(&a, xx, "x");
         printf("d/dx x^x: %s\n", bad == INVALID_INDEX ? "not supported" : "supported");
         check_clean(&a, "failed differentiate", before, bad);
+        expr_arena_clear(&a);
+    }
+
+    printf("----------------------------------------------------\n");
+    printf(" Example: Canonical form\n");
+    printf("----------------------------------------------------\n");
+    {
+        // operand order and grouping do not matter
+        expr_symbol(&a, "y");
+        expr_symbol(&a, "x");
+        expr_number(&a, "3");
+        expr_add(&a, 2);
+        ExprIndex u = expr_add(&a, 2);                     // y + (x + 3)
+        expr_number(&a, "3");
+        expr_symbol(&a, "y");
+        expr_add(&a, 2);
+        expr_symbol(&a, "x");
+        ExprIndex v = expr_add(&a, 2);                     // (3 + y) + x
+        show(&a, "u", u);
+        show(&a, "v", v);
+        ExprIndex us = expr_simplify(&a, u);
+        ExprIndex vs = expr_simplify(&a, v);
+        show(&a, "simplify(u)", us);
+        printf("simplify(u) == simplify(v): %s\n", expr_equal(&a, us, vs) ? "TRUE" : "FALSE");
+
+        // like terms and like factors
+        expr_symbol(&a, "x");
+        expr_symbol(&a, "x");
+        expr_number(&a, "3");
+        expr_symbol(&a, "x");
+        expr_mul(&a, 2);
+        show(&a, "x + x + 3*x", expr_simplify(&a, expr_add(&a, 3)));
+        expr_symbol(&a, "x");
+        expr_symbol(&a, "x");
+        expr_symbol(&a, "x");
+        show(&a, "x * x * x", expr_simplify(&a, expr_mul(&a, 3)));
+        expr_symbol(&a, "x");
+        expr_symbol(&a, "x");
+        expr_number(&a, "-1");
+        expr_pow(&a);
+        show(&a, "x * x^-1", expr_simplify(&a, expr_mul(&a, 2)));
+        expr_symbol(&a, "x");
+        expr_symbol(&a, "y");
+        expr_mul(&a, 2);
+        expr_symbol(&a, "y");
+        expr_symbol(&a, "x");
+        expr_number(&a, "-1");
+        expr_mul(&a, 3);
+        show(&a, "x*y + (y * x * -1)", expr_simplify(&a, expr_add(&a, 2)));
+
+        // sorted: numbers, then symbols and their powers, then functions
+        expr_symbol(&a, "y");
+        expr_number(&a, "2");
+        expr_pow(&a);
+        expr_symbol(&a, "x");
+        expr_func(&a, FUNC_SIN);
+        expr_symbol(&a, "x");
+        expr_number(&a, "3");
+        expr_symbol(&a, "x");
+        expr_number(&a, "2");
+        expr_pow(&a);
+        show(&a, "y^2 + sin(x) + x + 3 + x^2", expr_simplify(&a, expr_add(&a, 5)));
+
+        // numeric content of sums
+        expr_number(&a, "2");
+        expr_symbol(&a, "x");
+        expr_number(&a, "1");
+        expr_add(&a, 2);
+        show(&a, "2 * (x + 1)", expr_simplify(&a, expr_mul(&a, 2)));
+        expr_number(&a, "2");
+        expr_number(&a, "2");
+        expr_symbol(&a, "x");
+        expr_mul(&a, 2);
+        expr_add(&a, 2);
+        expr_symbol(&a, "y");
+        show(&a, "(2 + 2*x) * y", expr_simplify(&a, expr_mul(&a, 2)));
+        expr_number(&a, "1");
+        expr_symbol(&a, "x");
+        expr_sub(&a);
+        expr_symbol(&a, "y");
+        expr_mul(&a, 2);
+        expr_number(&a, "-1");
+        show(&a, "((1 - x) * y) * -1", expr_simplify(&a, expr_mul(&a, 2)));
+
+        // powers
+        expr_number(&a, "2");
+        expr_symbol(&a, "x");
+        expr_mul(&a, 2);
+        expr_number(&a, "2");
+        show(&a, "(2*x)^2", expr_simplify(&a, expr_pow(&a)));
+        expr_symbol(&a, "x");
+        expr_number(&a, "2");
+        expr_pow(&a);
+        expr_number(&a, "3");
+        show(&a, "(x^2)^3", expr_simplify(&a, expr_pow(&a)));
+        expr_number(&a, "2");
+        expr_number(&a, "2");
+        expr_symbol(&a, "x");
+        expr_mul(&a, 2);
+        expr_add(&a, 2);
+        expr_number(&a, "-2");
+        show(&a, "(2 + 2*x)^-2", expr_simplify(&a, expr_pow(&a)));
+        expr_symbol(&a, "x");
+        expr_number(&a, "1/2");
+        expr_pow(&a);
+        expr_symbol(&a, "x");
+        expr_number(&a, "1/2");
+        expr_pow(&a);
+        show(&a, "x^(1/2) * x^(1/2)", expr_simplify(&a, expr_mul(&a, 2)));
+
+        // functions
+        expr_symbol(&a, "y");
+        expr_func(&a, FUNC_LOG);
+        expr_func(&a, FUNC_EXP);
+        expr_number(&a, "0");
+        expr_func(&a, FUNC_SIN);
+        show(&a, "exp(log(y)) + sin(0)", expr_simplify(&a, expr_add(&a, 2)));
+        expr_arena_clear(&a);
     }
 
     expr_arena_clear(&a);

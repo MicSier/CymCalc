@@ -59,4 +59,15 @@ ExprIndex r = expr_keep(&a, m, result);         // drop everything above m excep
 expr_reset(&a, m);                              // or drop everything above m
 ```
 
-Available operations: `expr_simplify`, `expr_differentiate`, `expr_integrate`, `expr_substitute`, `expr_eval_numeric`, `expr_equal`, `expr_print`, `expr_to_string`, `expr_print_tree` and `expr_print_stack`. `expr_differentiate` and `expr_integrate` return `INVALID_INDEX` and leave the stack unchanged when no rule applies. See `examples/` for more.
+`expr_simplify` returns a canonical form. Sums and products are flattened, numbers are folded into one constant or coefficient, like terms and like factors are combined, and operands are sorted (numbers, then symbols and their powers, then functions). So inputs that differ only in the order or grouping of `+` and `*` simplify to identical expressions:
+```
+y + (x + 3)        -> (3 + x + y)
+x + x + 3*x        -> (5 * x)
+x * x^-1           -> 1
+2 * (x + 1)        -> (2 + (2 * x))
+(2 + 2*x) * y      -> (2 * (1 + x) * y)      sums inside products keep their content outside
+(2*x)^2            -> (4 * (x ^ 2))
+```
+Products of sums are not expanded.
+
+Available operations: `expr_simplify`, `expr_compare` (the canonical order), `expr_differentiate`, `expr_integrate`, `expr_substitute`, `expr_eval_numeric`, `expr_equal`, `expr_print`, `expr_to_string`, `expr_print_tree` and `expr_print_stack`. `expr_differentiate` and `expr_integrate` return `INVALID_INDEX` and leave the stack unchanged when no rule applies. See `examples/` for more.
