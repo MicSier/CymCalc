@@ -159,6 +159,8 @@ int expr_compare(const ExprArena* arena, ExprIndex a_idx, ExprIndex b_idx);
 //-----------------------------------------------
 
 ExprIndex expr_simplify(ExprArena* arena, ExprIndex e);
+// Simplify, then multiply out products and integer powers of sums.
+ExprIndex expr_expand(ExprArena* arena, ExprIndex e);
 // Return INVALID_INDEX (and leave the stack unchanged) when no rule applies.
 ExprIndex expr_differentiate(ExprArena* arena, ExprIndex e, const char* var);
 ExprIndex expr_integrate(ExprArena* arena, ExprIndex e, const char* var);
@@ -1800,6 +1802,174 @@ ExprIndex expr_simplify(ExprArena* a, ExprIndex e) {
     if (e == INVALID_INDEX) return INVALID_INDEX;
     size_t mark = expr_mark(a);
     return cc_finish(a, mark, cc_simplify(a, e));
+}
+
+//-----------------------------------------------
+// Expansion
+//-----------------------------------------------
+// Works on canonical input. A partial product is kept as the operands of a
+// scratch ADD node; each factor multiplies every term of it, and the new
+// partial product slides down over the old one.
+
+static bool cc_mul_has_sum(const ExprArena* a, ExprIndex p) {
+    if (!cc_is(a, p, EXPR_MUL)) return false;
+    ExprIndex buf[CC_KIDS_INLINE];
+    uint32_t n;
+    ExprIndex* kids = cc_kids(a, p, &n, buf);
+    bool found = false;
+    for (uint32_t k = 0; k < n && !found; k++) found = cc_is(a, kids[k], EXPR_ADD);
+    cc_kids_free(kids, buf);
+    return found;
+}
+
+// Product of already expanded factors, multiplied out over every sum factor.
+static ExprIndex cc_expand_product(ExprArena* a, const ExprIndex* fs, size_t n) {
+    size_t mark = expr_mark(a);
+    cc_push_num_si(a, 1, 1);
+    ExprIndex acc = cc_push_node(a, EXPR_ADD, 1);
+
+    for (size_t f = 0; f < n; f++) {
+        size_t round = expr_start(a, acc);
+        ExprIndex abuf[CC_KIDS_INLINE], fbuf[CC_KIDS_INLINE];
+        uint32_t na, nf = 1;
+        ExprIndex* ts = cc_kids(a, acc, &na, abuf);
+        ExprIndex* ss = fbuf;
+        if (cc_is(a, fs[f], EXPR_ADD)) ss = cc_kids(a, fs[f], &nf, fbuf);
+        else fbuf[0] = fs[f];
+
+        uint32_t count = 0;
+        for (uint32_t i = 0; i < na; i++) {
+            for (uint32_t j = 0; j < nf; j++) {
+                size_t pmark = expr_mark(a);
+                ExprIndex pair[2];
+                pair[0] = ts[i];
+                pair[1] = ss[j];
+                ExprIndex p = cc_canon_mul(a, pair, 2);
+                if (cc_mul_has_sum(a, p)) {
+                    // merged powers produced a sum factor, e.g. (1+x)^(1/2) * (1+x)^(1/2)
+                    ExprIndex kbuf[CC_KIDS_INLINE];
+                    uint32_t nk;
+                    ExprIndex* ks = cc_kids(a, p, &nk, kbuf);
+                    p = expr_keep(a, pmark, cc_expand_product(a, ks, nk));
+                    cc_kids_free(ks, kbuf);
+                }
+                if (cc_is(a, p, EXPR_ADD)) {
+                    count += cc_node(a, p)->ctx;
+                    expr_pop(a); // splice: its terms stay on the stack
+                } else {
+                    count++;
+                }
+            }
+        }
+        cc_kids_free(ts, abuf);
+        if (ss != fbuf) cc_kids_free(ss, fbuf);
+        acc = expr_keep(a, round, cc_push_node(a, EXPR_ADD, count));
+    }
+
+    ExprIndex buf[CC_KIDS_INLINE];
+    uint32_t nt;
+    ExprIndex* terms = cc_kids(a, acc, &nt, buf);
+    ExprIndex r = cc_canon_add(a, terms, nt);
+    cc_kids_free(terms, buf);
+    return expr_keep(a, mark, r);
+}
+
+static bool cc_small_int(const ExprArena* a, ExprIndex x, long* n) {
+    if (!cc_is(a, x, EXPR_NUMBER)) return false;
+    const mpq_t* q = cc_num(a, x);
+    if (mpz_cmp_ui(mpq_denref(*q), 1) != 0 || !mpz_fits_slong_p(mpq_numref(*q))) return false;
+    *n = mpz_get_si(mpq_numref(*q));
+    return true;
+}
+
+static ExprIndex cc_expand(ExprArena* a, ExprIndex i) {
+    size_t mark = expr_mark(a);
+    Expr e = *cc_node(a, i);
+    ExprIndex r;
+
+    switch (e.type) {
+        case EXPR_ADD:
+        case EXPR_MUL: {
+            ExprIndex buf[CC_KIDS_INLINE];
+            uint32_t n;
+            ExprIndex* ops = cc_kids(a, i, &n, buf);
+            for (uint32_t k = 0; k < n; k++) ops[k] = cc_expand(a, ops[k]);
+            r = e.type == EXPR_ADD ? cc_canon_add(a, ops, n) : cc_expand_product(a, ops, n);
+            cc_kids_free(ops, buf);
+            break;
+        }
+        case EXPR_POW: {
+            ExprIndex B = cc_expand(a, expr_child(a, i, 0));
+            ExprIndex X = cc_expand(a, i - 1);
+            long n;
+            if (cc_is(a, B, EXPR_ADD) && cc_small_int(a, X, &n) && n > 0) {
+                // (a + b)^n as an n-fold product. Negative powers stay as they
+                // are so they keep merging; cc_expand_denoms handles them last.
+                ExprIndex* fs = (ExprIndex*)cc_alloc((size_t)n, sizeof(ExprIndex));
+                for (long k = 0; k < n; k++) fs[k] = B;
+                r = cc_expand_product(a, fs, (size_t)n);
+                free(fs);
+            } else {
+                r = cc_simplify_pow(a, B, X);
+            }
+            break;
+        }
+        case EXPR_FUNC:
+            cc_expand(a, i - 1);
+            r = cc_simplify(a, cc_push_node(a, EXPR_FUNC, e.ctx));
+            break;
+        case EXPR_DIFF:
+        case EXPR_INT:
+            cc_expand(a, i - 1);
+            r = cc_push_node(a, e.type, cc_new_sym(a, cc_sym(a, i)));
+            break;
+        default:
+            return expr_copy(a, i);
+    }
+    return expr_keep(a, mark, r);
+}
+
+static bool cc_is_big_denom(const ExprArena* a, ExprIndex i) {
+    long n;
+    return cc_is(a, i, EXPR_POW) && cc_is(a, expr_child(a, i, 0), EXPR_ADD) &&
+           cc_small_int(a, i - 1, &n) && n <= -2;
+}
+
+// Rewrite every S^-n (S a sum, n >= 2) as (S^n multiplied out)^-1.
+static ExprIndex cc_expand_denoms(ExprArena* a, ExprIndex i) {
+    size_t mark = expr_mark(a);
+    Expr e = *cc_node(a, i);
+    if (cc_is_big_denom(a, i)) {
+        long n;
+        cc_small_int(a, i - 1, &n);
+        ExprIndex S = expr_child(a, i, 0);
+        ExprIndex* fs = (ExprIndex*)cc_alloc((size_t)-n, sizeof(ExprIndex));
+        for (long k = 0; k < -n; k++) fs[k] = S;
+        ExprIndex P = cc_expand_product(a, fs, (size_t)-n);
+        free(fs);
+        // multiplying out can create new denominators, e.g. (x^-1 + (5+x)^-2)^2
+        cc_expand_denoms(a, P);
+        cc_push_num_si(a, -1, 1);
+        return expr_keep(a, mark, cc_push_node(a, EXPR_POW, 0)); // re-sorted by the caller
+    }
+    uint32_t n = expr_arity(a, i);
+    if (n == 0) return expr_copy(a, i);
+    ExprIndex buf[CC_KIDS_INLINE];
+    ExprIndex* kids = cc_kids(a, i, &n, buf);
+    for (uint32_t k = 0; k < n; k++) cc_expand_denoms(a, kids[k]);
+    cc_kids_free(kids, buf);
+    uint32_t ctx = cc_has_sym(e.type) ? cc_new_sym(a, cc_sym(a, i)) : e.ctx;
+    return cc_push_node(a, e.type, ctx);
+}
+
+ExprIndex expr_expand(ExprArena* a, ExprIndex e) {
+    if (e == INVALID_INDEX) return INVALID_INDEX;
+    size_t mark = expr_mark(a);
+    ExprIndex x = cc_expand(a, cc_simplify(a, e));
+    bool denoms = false;
+    for (ExprIndex i = expr_start(a, x); i <= x && !denoms; i++) denoms = cc_is_big_denom(a, i);
+    if (denoms) x = cc_simplify(a, cc_expand_denoms(a, x)); // re-sort the rewritten factors
+    return cc_finish(a, mark, x);
 }
 
 #endif // CYMCALC_IMPLEMENTATION
