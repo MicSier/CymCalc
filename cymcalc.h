@@ -51,7 +51,8 @@ typedef enum {
     EXPR_FUNC,   // ctx = FuncType, 1 operand
     EXPR_DIFF,   // ctx = slot in arena->syms (variable), 1 operand
     EXPR_INT,    // ctx = slot in arena->syms (variable), 1 operand
-    EXPR_MATRIX  // ctx = rows << 16 | cols, rows*cols operands in row-major order
+    EXPR_MATRIX, // ctx = rows << 16 | cols, rows*cols operands in row-major order
+    EXPR_BLADE   // ctx = bitmask of basis vectors (geometric algebra), no operands
 } ExprType;
 
 // Supported functions
@@ -94,6 +95,12 @@ typedef struct {
     NumArena nums;
     SymArena syms;
     size_t used;
+    // Geometric algebra metric, set with expr_ga_algebra. All zero means
+    // Euclidean with basis vectors e1, e2, ...
+    uint32_t ga_neg;  // basis vectors squaring to -1
+    uint32_t ga_null; // basis vectors squaring to 0
+    uint32_t ga_dim;  // number of basis vectors, 0 if not set
+    int32_t ga_first; // index of the first basis vector when ga_dim > 0
 } ExprArena;
 
 
@@ -152,6 +159,42 @@ ExprIndex expr_jacobian(ExprArena* arena, ExprIndex f, ExprIndex vars); // m x n
 ExprIndex expr_gradient(ExprArena* arena, ExprIndex f, ExprIndex vars); // n x 1, f scalar
 ExprIndex expr_hessian(ExprArena* arena, ExprIndex f, ExprIndex vars);  // n x n, f scalar
 void expr_eval_numeric_matrix(const ExprArena* arena, ExprIndex m, double* out); // row-major
+
+//-----------------------------------------------
+// Geometric algebra
+//-----------------------------------------------
+// Basis blades are leaves; a multivector is an ordinary expression such as
+// x*e1 + y*e12. expr_simplify turns products into geometric products (scalars
+// commute, blades multiply in order) and returns one term per blade with
+// expanded coefficients, scalars first, then blades by grade and index:
+//     expr_ga_algebra(a, "+++", 1);                  // 3D Euclidean: e1, e2, e3
+//     expr_ga_basis(a, 1); expr_ga_basis(a, 2);
+//     expr_simplify(a, expr_mul(a, 2));              // e12
+// The operations below simplify their arguments first.
+
+// metric: one of '+', '-', '0' per basis vector, e.g. "+++" (3D), "0++" (2D PGA),
+// "+---" (spacetime), "++++-" (CGA). first_index names the first basis vector.
+void expr_ga_algebra(ExprArena* arena, const char* metric, int first_index);
+ExprIndex expr_ga_basis(ExprArena* arena, int index);       // pushes e_index
+ExprIndex expr_ga_blade(ExprArena* arena, uint32_t mask);   // bit k = (k+1)-th basis vector; 0 pushes 1
+ExprIndex expr_ga_pseudoscalar(ExprArena* arena);
+bool expr_is_multivector(const ExprArena* arena, ExprIndex e); // simplified expression with blades
+
+ExprIndex expr_ga_wedge(ExprArena* arena, ExprIndex A, ExprIndex B);          // A ^ B
+ExprIndex expr_ga_lcontract(ExprArena* arena, ExprIndex A, ExprIndex B);      // A _| B
+ExprIndex expr_ga_scalar_product(ExprArena* arena, ExprIndex A, ExprIndex B); // <A B>_0
+ExprIndex expr_ga_regressive(ExprArena* arena, ExprIndex A, ExprIndex B);     // A v B, metric-free
+ExprIndex expr_ga_grade(ExprArena* arena, ExprIndex A, uint32_t k);           // <A>_k
+ExprIndex expr_ga_reverse(ExprArena* arena, ExprIndex A);
+ExprIndex expr_ga_involute(ExprArena* arena, ExprIndex A);
+ExprIndex expr_ga_conjugate(ExprArena* arena, ExprIndex A);
+ExprIndex expr_ga_dual(ExprArena* arena, ExprIndex A);       // A I^-1, non-degenerate metrics
+ExprIndex expr_ga_norm2(ExprArena* arena, ExprIndex A);      // <A ~A>_0
+ExprIndex expr_ga_inverse(ExprArena* arena, ExprIndex A);    // ~A / (A ~A); INVALID_INDEX unless A ~A is a nonzero scalar
+ExprIndex expr_ga_sandwich(ExprArena* arena, ExprIndex R, ExprIndex X); // R X ~R
+ExprIndex expr_ga_component(ExprArena* arena, ExprIndex A, uint32_t mask); // coefficient of a blade
+ExprIndex expr_ga_from_vector(ExprArena* arena, ExprIndex v); // [x; y; z] -> x e1 + y e2 + z e3
+ExprIndex expr_ga_to_vector(ExprArena* arena, ExprIndex A);   // grade-1 coefficients as a column
 
 //-----------------------------------------------
 // Stack management
@@ -367,6 +410,39 @@ static uint32_t cc_cols(const ExprArena* a, ExprIndex m) {
     return cc_node(a, m)->ctx & 0xFFFFu;
 }
 
+// A canonical multivector term: a blade, or a product ending in a blade.
+static bool cc_is_mv_term(const ExprArena* a, ExprIndex t) {
+    return cc_is(a, t, EXPR_BLADE) || (cc_is(a, t, EXPR_MUL) && cc_is(a, t - 1, EXPR_BLADE));
+}
+
+// Is the simplified expression i multivector-valued (does it carry blades)?
+static bool cc_is_mv(const ExprArena* a, ExprIndex i) {
+    if (cc_is_mv_term(a, i)) return true;
+    if (!cc_is(a, i, EXPR_ADD)) return false;
+    ExprIndex buf[CC_KIDS_INLINE];
+    uint32_t n;
+    ExprIndex* kids = cc_kids(a, i, &n, buf);
+    bool found = false;
+    for (uint32_t k = 0; k < n && !found; k++) found = cc_is_mv_term(a, kids[k]);
+    cc_kids_free(kids, buf);
+    return found;
+}
+
+static uint32_t cc_popcount(size_t x);
+
+// Blade order: by grade, then by index list (e1 < e2 < e12 < e13 < e23 < e123).
+static int cc_blade_cmp(uint32_t m1, uint32_t m2) {
+    uint32_t g1 = cc_popcount(m1), g2 = cc_popcount(m2);
+    if (g1 != g2) return g1 < g2 ? -1 : 1;
+    while (m1 != m2) {
+        uint32_t l1 = m1 & (~m1 + 1), l2 = m2 & (~m2 + 1);
+        if (l1 != l2) return l1 < l2 ? -1 : 1;
+        m1 ^= l1;
+        m2 ^= l2;
+    }
+    return 0;
+}
+
 // Entries of a MATRIX node in row-major order; release with free().
 static ExprIndex* cc_entries(const ExprArena* a, ExprIndex m) {
     uint32_t n = expr_arity(a, m);
@@ -553,7 +629,8 @@ uint32_t expr_arity(const ExprArena* a, ExprIndex idx) {
     const Expr* e = cc_node(a, idx);
     switch (e->type) {
         case EXPR_NUMBER:
-        case EXPR_SYMBOL: return 0;
+        case EXPR_SYMBOL:
+        case EXPR_BLADE:  return 0;
         case EXPR_ADD:
         case EXPR_MUL:    return e->ctx;
         case EXPR_POW:    return 2;
@@ -811,6 +888,22 @@ static void cc_write(const ExprArena* a, ExprIndex i, CcStr* s) {
             cc_str_put(s, ")d");
             cc_str_put(s, (*cc_symslot(a, e->ctx)));
             break;
+        case EXPR_BLADE: { // e12, or e1_10 when an index is outside 0..9
+            int first = a->ga_dim ? a->ga_first : 1;
+            bool digits = true;
+            for (uint32_t k = 0; k < 32; k++)
+                if (((e->ctx >> k) & 1) && (first + (int)k < 0 || first + (int)k > 9)) digits = false;
+            cc_str_put(s, "e");
+            bool sep = false;
+            for (uint32_t k = 0; k < 32; k++) {
+                if (!((e->ctx >> k) & 1)) continue;
+                char buf[16];
+                snprintf(buf, sizeof(buf), "%s%d", (sep && !digits) ? "_" : "", first + (int)k);
+                cc_str_put(s, buf);
+                sep = true;
+            }
+            break;
+        }
         case EXPR_MATRIX: { // [a, b; c, d]
             ExprIndex* ent = cc_entries(a, i);
             uint32_t r = cc_rows(a, i), c = cc_cols(a, i);
@@ -863,6 +956,7 @@ static void cc_label(const ExprArena* a, ExprIndex i, char* buf, size_t n) {
         case EXPR_FUNC:   snprintf(buf, n, "FUNC: %s", func_type_name((FuncType)e->ctx)); break;
         case EXPR_DIFF:   snprintf(buf, n, "DIFF w.r.t. %s", (*cc_symslot(a, e->ctx))); break;
         case EXPR_MATRIX: snprintf(buf, n, "MATRIX %ux%u", e->ctx >> 16, e->ctx & 0xFFFFu); break;
+        case EXPR_BLADE:  snprintf(buf, n, "BLADE mask 0x%x", e->ctx); break;
         case EXPR_INT:    snprintf(buf, n, "INTEGRAL w.r.t. %s", (*cc_symslot(a, e->ctx))); break;
         default:          snprintf(buf, n, "???"); break;
     }
@@ -988,6 +1082,9 @@ double expr_eval_numeric(const ExprArena* a, ExprIndex root) {
             case EXPR_MATRIX:
                 fprintf(stderr, "expr_eval_numeric: expression is a matrix; use expr_eval_numeric_matrix.\n");
                 exit(1);
+            case EXPR_BLADE:
+                fprintf(stderr, "expr_eval_numeric: expression is a multivector; use expr_ga_component.\n");
+                exit(1);
             case EXPR_DIFF:
             case EXPR_INT:
                 fprintf(stderr, "Cannot numerically evaluate an unevaluated %s; simplify first.\n",
@@ -1015,6 +1112,7 @@ static ExprIndex cc_diff(ExprArena* a, ExprIndex i, const char* var) {
 
     switch (e.type) {
         case EXPR_NUMBER:
+        case EXPR_BLADE:
             return cc_push_num_si(a, 0, 1);
 
         case EXPR_SYMBOL:
@@ -1211,6 +1309,12 @@ static ExprIndex cc_int(ExprArena* a, ExprIndex i, const char* var) {
             // ∫c dx = c * x
             expr_copy(a, i);
             expr_symbol(a, var);
+            return cc_push_node(a, EXPR_MUL, 2);
+
+        case EXPR_BLADE:
+            // ∫B dx = x * B
+            expr_symbol(a, var);
+            expr_copy(a, i);
             return cc_push_node(a, EXPR_MUL, 2);
 
         case EXPR_SYMBOL:
@@ -1412,6 +1516,7 @@ static int cc_kind_rank(ExprType t) {
         case EXPR_FUNC:   return 1;
         case EXPR_DIFF:   return 2;
         case EXPR_INT:    return 3;
+        case EXPR_BLADE:  return 5;
         default:          return 4;
     }
 }
@@ -1453,6 +1558,8 @@ int expr_compare(const ExprArena* a, ExprIndex u, ExprIndex v) {
                 int c = strcmp(cc_sym(a, u), cc_sym(a, v));
                 return c ? cc_sign(c) : expr_compare(a, u - 1, v - 1);
             }
+            case EXPR_BLADE:
+                return cc_blade_cmp(cc_node(a, u)->ctx, cc_node(a, v)->ctx);
             case EXPR_MATRIX: {
                 uint32_t cu = cc_node(a, u)->ctx, cv = cc_node(a, v)->ctx;
                 if (cu != cv) return cu < cv ? -1 : 1;
@@ -1491,7 +1598,7 @@ int expr_compare(const ExprArena* a, ExprIndex u, ExprIndex v) {
 //     (2 + 2*x) * y -> 2 * y * (1 + x); likewise (2 + 2*x)^n -> 2^n * (1 + x)^n
 //   - a coefficient times a lone sum is distributed: 2*(1 + x) -> 2 + 2*x
 //   - x^0 -> 1, x^1 -> x, 1^x -> 1, 0^c -> 0 for c > 0, c^n folded for rational
-//     c and integer n, and for integer n: (x^a)^n -> x^(a*n), (x*y)^n -> x^n * y^n
+//     c and integer n, c^(p/q) folded when c is an exact q-th power, and for integer n: (x^a)^n -> x^(a*n), (x*y)^n -> x^n * y^n
 //   - sin(0), cos(0), exp(0), log(1) fold; exp(log(u)) -> u, log(exp(u)) -> u
 // Two inputs that differ only in the order of operands of sums and products
 // simplify to identical expressions.
@@ -1552,9 +1659,22 @@ static void cc_sort_ids(const ExprArena* a, size_t* ids, size_t n, const ExprInd
 }
 
 static ExprIndex cc_simplify(ExprArena* a, ExprIndex i);
+
+// A number below 0, or a product with a negative leading coefficient.
+static bool cc_is_negative(const ExprArena* a, ExprIndex i) {
+    if (cc_is(a, i, EXPR_NUMBER)) return mpq_sgn(*cc_num(a, i)) < 0;
+    return cc_is(a, i, EXPR_MUL) && cc_is(a, expr_child(a, i, 0), EXPR_NUMBER) &&
+           mpq_sgn(*cc_num(a, expr_child(a, i, 0))) < 0;
+}
+
 static ExprIndex cc_mat_sum(ExprArena* a, const ExprIndex* ops, size_t n);
 static ExprIndex cc_mat_product(ExprArena* a, const ExprIndex* ops, size_t n);
 static ExprIndex cc_mat_power(ExprArena* a, ExprIndex B, ExprIndex X);
+static ExprIndex cc_mv_sum(ExprArena* a, const ExprIndex* ops, size_t n);
+static ExprIndex cc_mv_product(ExprArena* a, const ExprIndex* ops, size_t n);
+static ExprIndex cc_mv_power(ExprArena* a, ExprIndex B, ExprIndex X);
+static ExprIndex cc_mv_exp(ExprArena* a, ExprIndex A);
+static ExprIndex cc_mv_calculus(ExprArena* a, ExprIndex A, const char* var, bool diff);
 static ExprIndex cc_canon_add(ExprArena* a, const ExprIndex* ops, size_t n_ops);
 static ExprIndex cc_canon_mul(ExprArena* a, const ExprIndex* ops, size_t n_ops);
 static ExprIndex cc_simplify_pow(ExprArena* a, ExprIndex B, ExprIndex X);
@@ -1797,7 +1917,10 @@ static ExprIndex cc_canon_mul(ExprArena* a, const ExprIndex* ops, size_t n_ops) 
                 if (cc_is(a, p, EXPR_NUMBER)) {
                     mpq_mul(coeff, coeff, *cc_num(a, p));
                 } else {
-                    if (cc_is(a, p, EXPR_MUL)) again = true; // e.g. (x*y)^1: flatten again
+                    // Regroup when the merged power is a product, e.g. (x*y)^1, or
+                    // has a new base, e.g. (x^y)^(1/2) * (x^y)^(1/2) -> x^y.
+                    ExprIndex pb = cc_is(a, p, EXPR_POW) ? expr_child(a, p, 0) : p;
+                    if (cc_is(a, p, EXPR_MUL) || !expr_equal(a, pb, base[first])) again = true;
                     cc_list_push(&R, p);
                 }
             }
@@ -1852,6 +1975,36 @@ static bool cc_sum_is_primitive(const ExprArena* a, ExprIndex S) {
     return primitive;
 }
 
+// Push c^(p/q) and return true when the rational number c != 0 is an exact
+// q-th power (q > 1).
+static bool cc_rational_root(ExprArena* a, ExprIndex B, ExprIndex X, ExprIndex* out) {
+    const mpq_t* x = cc_num(a, X);
+    const mpq_t* c = cc_num(a, B);
+    if (mpz_cmp_ui(mpq_denref(*x), 1) == 0 || !mpz_fits_ulong_p(mpq_denref(*x)) ||
+        !mpz_fits_slong_p(mpq_numref(*x)) || mpq_sgn(*c) == 0)
+        return false;
+    unsigned long q = mpz_get_ui(mpq_denref(*x));
+    long p = mpz_get_si(mpq_numref(*x));
+    if (mpq_sgn(*c) < 0 && q % 2 == 0) return false;
+    mpz_t rn, rd;
+    mpz_init(rn);
+    mpz_init(rd);
+    bool exact = mpz_root(rn, mpq_numref(*c), q) && mpz_root(rd, mpq_denref(*c), q);
+    if (exact) {
+        unsigned long m = p < 0 ? 0UL - (unsigned long)p : (unsigned long)p;
+        uint32_t slot = cc_new_num(a);
+        mpq_ptr r = cc_numslot(a, slot);
+        mpz_pow_ui(mpq_numref(r), rn, m);
+        mpz_pow_ui(mpq_denref(r), rd, m);
+        mpq_canonicalize(r);
+        if (p < 0) mpq_inv(r, r);
+        *out = cc_push_node(a, EXPR_NUMBER, slot);
+    }
+    mpz_clear(rn);
+    mpz_clear(rd);
+    return exact;
+}
+
 // Canonical B ^ X for already simplified B and X.
 static ExprIndex cc_simplify_pow(ExprArena* a, ExprIndex B, ExprIndex X) {
     size_t mark = expr_mark(a);
@@ -1876,6 +2029,8 @@ static ExprIndex cc_simplify_pow(ExprArena* a, ExprIndex B, ExprIndex X) {
         mpz_pow_ui(mpq_denref(q), mpq_denref(*cc_num(a, B)), m);
         if (n < 0) mpq_inv(q, q);
         r = cc_push_node(a, EXPR_NUMBER, slot);
+    } else if (cc_is(a, B, EXPR_NUMBER) && cc_is(a, X, EXPR_NUMBER) && cc_rational_root(a, B, X, &r)) {
+        // c^(p/q) for rational c that is a perfect q-th power, e.g. 8^(-2/3) -> 1/4
     } else if (x_int && cc_is(a, B, EXPR_ADD) && !cc_sum_is_primitive(a, B)) {
         // (c * S)^n -> c^n * S^n for the primitive part S
         mpq_t content;
@@ -1917,6 +2072,7 @@ static ExprIndex cc_simplify(ExprArena* a, ExprIndex i) {
     switch (e.type) {
         case EXPR_NUMBER:
         case EXPR_SYMBOL:
+        case EXPR_BLADE:
             return expr_copy(a, i);
 
         case EXPR_ADD:
@@ -1926,13 +2082,16 @@ static ExprIndex cc_simplify(ExprArena* a, ExprIndex i) {
             if (n == 0) return cc_push_num_si(a, is_add ? 0 : 1, 1);
             ExprIndex buf[CC_KIDS_INLINE];
             ExprIndex* ops = cc_kids(a, i, &n, buf);
-            bool matrices = false;
+            bool matrices = false, mvs = false;
             for (uint32_t k = 0; k < n; k++) {
                 ops[k] = cc_simplify(a, ops[k]);
                 matrices |= cc_is(a, ops[k], EXPR_MATRIX);
+                mvs |= cc_is_mv(a, ops[k]);
             }
+            if (matrices && mvs) cc_die("cannot combine matrices and multivectors");
             ExprIndex r;
             if (matrices) r = is_add ? cc_mat_sum(a, ops, n) : cc_mat_product(a, ops, n);
+            else if (mvs) r = is_add ? cc_mv_sum(a, ops, n) : cc_mv_product(a, ops, n);
             else r = is_add ? cc_canon_add(a, ops, n) : cc_canon_mul(a, ops, n);
             cc_kids_free(ops, buf);
             return expr_keep(a, mark, r);
@@ -1943,6 +2102,8 @@ static ExprIndex cc_simplify(ExprArena* a, ExprIndex i) {
             ExprIndex X = cc_simplify(a, i - 1);
             if (cc_is(a, B, EXPR_MATRIX) || cc_is(a, X, EXPR_MATRIX))
                 return expr_keep(a, mark, cc_mat_power(a, B, X));
+            if (cc_is_mv(a, B) || cc_is_mv(a, X))
+                return expr_keep(a, mark, cc_mv_power(a, B, X));
             return expr_keep(a, mark, cc_simplify_pow(a, B, X));
         }
 
@@ -1953,6 +2114,27 @@ static ExprIndex cc_simplify(ExprArena* a, ExprIndex i) {
                 fprintf(stderr, "cymcalc: %s of a matrix is not supported; apply it to the entries\n",
                         func_type_name(f));
                 exit(1);
+            }
+            if (cc_is_mv(a, A)) {
+                if (f != FUNC_EXP) {
+                    fprintf(stderr, "cymcalc: %s of a multivector is not supported\n", func_type_name(f));
+                    exit(1);
+                }
+                return expr_keep(a, mark, cc_mv_exp(a, A));
+            }
+            if ((f == FUNC_SIN || f == FUNC_COS) && cc_is_negative(a, A)) {
+                // cos(-u) = cos(u), sin(-u) = -sin(u)
+                ExprIndex pair[2];
+                pair[0] = cc_push_num_si(a, -1, 1);
+                pair[1] = A;
+                cc_canon_mul(a, pair, 2); // u is on top
+                ExprIndex fu = cc_simplify(a, cc_push_node(a, EXPR_FUNC, e.ctx));
+                if (f == FUNC_SIN) {
+                    pair[0] = cc_push_num_si(a, -1, 1);
+                    pair[1] = fu;
+                    fu = cc_canon_mul(a, pair, 2);
+                }
+                return expr_keep(a, mark, fu);
             }
             bool inner_log = cc_is(a, A, EXPR_FUNC) && cc_node(a, A)->ctx == FUNC_LOG;
             bool inner_exp = cc_is(a, A, EXPR_FUNC) && cc_node(a, A)->ctx == FUNC_EXP;
@@ -1970,6 +2152,8 @@ static ExprIndex cc_simplify(ExprArena* a, ExprIndex i) {
             // Evaluate the operator if we can, otherwise keep it symbolic.
             const char* var = (*cc_symslot(a, e.ctx));
             ExprIndex inner = cc_simplify(a, i - 1);
+            if (cc_is_mv(a, inner)) // coefficient by coefficient
+                return expr_keep(a, mark, cc_mv_calculus(a, inner, var, e.type == EXPR_DIFF));
             size_t inner_mark = expr_mark(a);
             ExprIndex done = e.type == EXPR_DIFF ? cc_diff(a, inner, var) : cc_int(a, inner, var);
             if (done != INVALID_INDEX)
@@ -1981,8 +2165,10 @@ static ExprIndex cc_simplify(ExprArena* a, ExprIndex i) {
         case EXPR_MATRIX: {
             ExprIndex* ent = cc_entries(a, i);
             uint32_t n = expr_arity(a, i);
-            for (uint32_t k = 0; k < n; k++)
-                if (cc_is(a, cc_simplify(a, ent[k]), EXPR_MATRIX)) cc_die("matrix entries must be scalars");
+            for (uint32_t k = 0; k < n; k++) {
+                ExprIndex r = cc_simplify(a, ent[k]);
+                if (cc_is(a, r, EXPR_MATRIX) || cc_is_mv(a, r)) cc_die("matrix entries must be scalars");
+            }
             free(ent);
             return cc_push_node(a, EXPR_MATRIX, e.ctx); // entries sit right below
         }
@@ -2078,6 +2264,7 @@ static bool cc_small_int(const ExprArena* a, ExprIndex x, long* n) {
 }
 
 static ExprIndex cc_expand(ExprArena* a, ExprIndex i) {
+    if (cc_is_mv(a, i)) return expr_copy(a, i); // coefficients are already expanded
     size_t mark = expr_mark(a);
     Expr e = *cc_node(a, i);
     ExprIndex r;
@@ -2647,6 +2834,670 @@ void expr_eval_numeric_matrix(const ExprArena* a, ExprIndex M, double* out) {
     uint32_t n = expr_arity(a, M);
     for (uint32_t k = 0; k < n; k++) out[k] = expr_eval_numeric(a, ent[k]);
     free(ent);
+}
+
+//-----------------------------------------------
+// Geometric algebra
+//-----------------------------------------------
+// A canonical multivector is a sum of terms coefficient * blade with one term
+// per blade and expanded scalar coefficients: scalar terms first, then blade
+// terms in blade order. Internally a multivector is handled as parallel lists
+// of coefficient roots and blade masks.
+
+enum { CC_GEOMETRIC, CC_WEDGE, CC_LCONTRACT, CC_SCALAR };
+enum { CC_REVERSE, CC_INVOLUTE, CC_CONJUGATE, CC_GRADE };
+
+typedef struct {
+    ExprIndex* c;
+    uint32_t* m;
+    size_t n;
+    size_t cap;
+} CcTerms;
+
+static void cc_terms_push(CcTerms* T, ExprIndex c, uint32_t m) {
+    if (T->n == T->cap) {
+        size_t cap = T->cap ? 2 * T->cap : 8;
+        ExprIndex* nc = (ExprIndex*)realloc(T->c, cap * sizeof(ExprIndex));
+        uint32_t* nm = (uint32_t*)realloc(T->m, cap * sizeof(uint32_t));
+        if (!nc || !nm) cc_die("out of memory");
+        T->c = nc;
+        T->m = nm;
+        T->cap = cap;
+    }
+    T->c[T->n] = c;
+    T->m[T->n] = m;
+    T->n++;
+}
+
+static void cc_terms_free(CcTerms* T) {
+    free(T->c);
+    free(T->m);
+    T->c = NULL;
+    T->m = NULL;
+    T->n = T->cap = 0;
+}
+
+static uint32_t cc_ga_full(const ExprArena* a, const char* who) {
+    if (!a->ga_dim) {
+        fprintf(stderr, "cymcalc: %s: set the algebra with expr_ga_algebra first\n", who);
+        exit(1);
+    }
+    return a->ga_dim == 32 ? 0xFFFFFFFFu : ((1u << a->ga_dim) - 1);
+}
+
+// Sign of reordering the basis vectors of x followed by those of y into
+// increasing order.
+static int cc_reorder_sign(uint32_t x, uint32_t y) {
+    uint32_t swaps = 0;
+    for (x >>= 1; x; x >>= 1) swaps += cc_popcount(x & y);
+    return (swaps & 1) ? -1 : 1;
+}
+
+// Product of basis blades m1 and m2 under `rule`. Returns +1, -1, or 0 when the
+// product vanishes, and the resulting blade in *out.
+static int cc_blade_mul(const ExprArena* a, uint32_t m1, uint32_t m2, int rule, uint32_t* out) {
+    if (rule == CC_WEDGE && (m1 & m2)) return 0;
+    if (rule == CC_LCONTRACT && (m1 & m2) != m1) return 0;
+    if (rule == CC_SCALAR && m1 != m2) return 0;
+    uint32_t common = m1 & m2;
+    if (common & a->ga_null) return 0;
+    int s = cc_reorder_sign(m1, m2);
+    if (cc_popcount(common & a->ga_neg) & 1) s = -s;
+    *out = m1 ^ m2;
+    return s;
+}
+
+// Append the terms of a simplified scalar or multivector.
+static void cc_mv_split(ExprArena* a, ExprIndex A, CcTerms* T) {
+    if (!cc_is_mv(a, A)) {
+        cc_terms_push(T, cc_expand(a, A), 0);
+        return;
+    }
+    ExprIndex buf[CC_KIDS_INLINE];
+    uint32_t n = 1;
+    ExprIndex* ts = buf;
+    if (cc_is(a, A, EXPR_ADD)) ts = cc_kids(a, A, &n, buf);
+    else buf[0] = A;
+    for (uint32_t k = 0; k < n; k++) {
+        ExprIndex t = ts[k];
+        if (cc_is(a, t, EXPR_BLADE)) {
+            cc_terms_push(T, cc_push_num_si(a, 1, 1), cc_node(a, t)->ctx);
+        } else if (!cc_is_mv_term(a, t)) {
+            cc_terms_push(T, cc_expand(a, t), 0);
+        } else {
+            uint32_t mask = cc_node(a, t - 1)->ctx, nk = cc_node(a, t)->ctx;
+            ExprIndex coef;
+            if (nk < 2) {
+                coef = cc_push_num_si(a, 1, 1);
+            } else if (nk == 2) {
+                coef = expr_child(a, t, 0);
+            } else {
+                ExprIndex kb[CC_KIDS_INLINE];
+                uint32_t m;
+                ExprIndex* ks = cc_kids(a, t, &m, kb);
+                for (uint32_t j = 0; j + 1 < m; j++) expr_copy(a, ks[j]);
+                cc_kids_free(ks, kb);
+                coef = cc_push_node(a, EXPR_MUL, m - 1);
+            }
+            cc_terms_push(T, cc_expand(a, coef), mask);
+        }
+    }
+    cc_kids_free(ts, buf);
+}
+
+// Sort by blade, add coefficients of equal blades, drop zeros.
+static CcTerms cc_mv_collect(ExprArena* a, const CcTerms* T) {
+    size_t n = T->n;
+    size_t* ids = (size_t*)cc_alloc(n, sizeof(size_t));
+    ExprIndex* list = (ExprIndex*)cc_alloc(n, sizeof(ExprIndex));
+    for (size_t k = 0; k < n; k++) ids[k] = k;
+    for (size_t k = 1; k < n; k++) { // stable insertion sort
+        size_t id = ids[k], j = k;
+        while (j > 0 && cc_blade_cmp(T->m[ids[j - 1]], T->m[id]) > 0) {
+            ids[j] = ids[j - 1];
+            j--;
+        }
+        ids[j] = id;
+    }
+    CcTerms R = {NULL, NULL, 0, 0};
+    for (size_t j = 0; j < n;) {
+        size_t k = j, nl = 0;
+        while (k < n && T->m[ids[k]] == T->m[ids[j]]) list[nl++] = T->c[ids[k++]];
+        ExprIndex c = nl == 1 ? list[0] : cc_canon_add(a, list, nl);
+        if (!cc_is_num_si(a, c, 0)) cc_terms_push(&R, c, T->m[ids[j]]);
+        j = k;
+    }
+    free(ids);
+    free(list);
+    return R;
+}
+
+static CcTerms cc_mv_terms(ExprArena* a, ExprIndex A) {
+    CcTerms T = {NULL, NULL, 0, 0};
+    cc_mv_split(a, A, &T);
+    CcTerms R = cc_mv_collect(a, &T);
+    cc_terms_free(&T);
+    return R;
+}
+
+// Push the canonical multivector of collected terms.
+static ExprIndex cc_mv_build(ExprArena* a, const CcTerms* T) {
+    uint32_t count = 0;
+    for (size_t k = 0; k < T->n; k++) {
+        ExprIndex c = T->c[k];
+        uint32_t m = T->m[k];
+        if (m == 0 && cc_is(a, c, EXPR_ADD)) { // scalar terms join the top-level sum
+            ExprIndex buf[CC_KIDS_INLINE];
+            uint32_t n;
+            ExprIndex* kids = cc_kids(a, c, &n, buf);
+            for (uint32_t j = 0; j < n; j++) expr_copy(a, kids[j]);
+            cc_kids_free(kids, buf);
+            count += n;
+            continue;
+        }
+        if (m == 0) {
+            expr_copy(a, c);
+        } else if (cc_is_num_si(a, c, 1)) {
+            cc_push_node(a, EXPR_BLADE, m);
+        } else if (cc_is(a, c, EXPR_MUL)) {
+            ExprIndex buf[CC_KIDS_INLINE];
+            uint32_t n;
+            ExprIndex* kids = cc_kids(a, c, &n, buf);
+            for (uint32_t j = 0; j < n; j++) expr_copy(a, kids[j]);
+            cc_kids_free(kids, buf);
+            cc_push_node(a, EXPR_BLADE, m);
+            cc_push_node(a, EXPR_MUL, n + 1);
+        } else {
+            expr_copy(a, c);
+            cc_push_node(a, EXPR_BLADE, m);
+            cc_push_node(a, EXPR_MUL, 2);
+        }
+        count++;
+    }
+    if (count == 0) return cc_push_num_si(a, 0, 1);
+    return count == 1 ? a->used - 1 : cc_push_node(a, EXPR_ADD, count);
+}
+
+static CcTerms cc_mv_mul_terms(ExprArena* a, const CcTerms* T, const CcTerms* U, int rule) {
+    CcTerms V = {NULL, NULL, 0, 0};
+    for (size_t i = 0; i < T->n; i++) {
+        for (size_t j = 0; j < U->n; j++) {
+            uint32_t m;
+            int s = cc_blade_mul(a, T->m[i], U->m[j], rule, &m);
+            if (!s) continue;
+            ExprIndex fs[3];
+            size_t nf = 0;
+            if (s < 0) fs[nf++] = cc_push_num_si(a, -1, 1);
+            fs[nf++] = T->c[i];
+            fs[nf++] = U->c[j];
+            cc_terms_push(&V, cc_expand_product(a, fs, nf), m);
+        }
+    }
+    CcTerms R = cc_mv_collect(a, &V);
+    cc_terms_free(&V);
+    return R;
+}
+
+static CcTerms cc_terms_map(ExprArena* a, const CcTerms* T, int op, uint32_t grade) {
+    CcTerms R = {NULL, NULL, 0, 0};
+    for (size_t k = 0; k < T->n; k++) {
+        uint32_t g = cc_popcount(T->m[k]);
+        int s = 1;
+        if (op == CC_GRADE) {
+            if (g != grade) continue;
+        } else {
+            int rev = ((g * (g - 1) / 2) & 1) ? -1 : 1, inv = (g & 1) ? -1 : 1;
+            s = op == CC_REVERSE ? rev : op == CC_INVOLUTE ? inv : rev * inv;
+        }
+        ExprIndex c = T->c[k];
+        if (s < 0) {
+            ExprIndex fs[2];
+            fs[0] = cc_push_num_si(a, -1, 1);
+            fs[1] = c;
+            c = cc_expand_product(a, fs, 2);
+        }
+        cc_terms_push(&R, c, T->m[k]);
+    }
+    return R;
+}
+
+static ExprIndex cc_mv_sum(ExprArena* a, const ExprIndex* ops, size_t n) {
+    CcTerms T = {NULL, NULL, 0, 0};
+    for (size_t k = 0; k < n; k++) cc_mv_split(a, ops[k], &T);
+    CcTerms R = cc_mv_collect(a, &T);
+    ExprIndex r = cc_mv_build(a, &R);
+    cc_terms_free(&T);
+    cc_terms_free(&R);
+    return r;
+}
+
+// Geometric product of simplified operands, in order.
+static ExprIndex cc_mv_product(ExprArena* a, const ExprIndex* ops, size_t n) {
+    CcTerms T = {NULL, NULL, 0, 0};
+    cc_terms_push(&T, cc_push_num_si(a, 1, 1), 0);
+    for (size_t k = 0; k < n; k++) {
+        CcTerms U = cc_mv_terms(a, ops[k]);
+        CcTerms P = cc_mv_mul_terms(a, &T, &U, CC_GEOMETRIC);
+        cc_terms_free(&T);
+        cc_terms_free(&U);
+        T = P;
+    }
+    ExprIndex r = cc_mv_build(a, &T);
+    cc_terms_free(&T);
+    return r;
+}
+
+// ~A / (A ~A) when A ~A is a nonzero scalar, else INVALID_INDEX.
+static ExprIndex cc_mv_inverse(ExprArena* a, ExprIndex A) {
+    size_t mark = expr_mark(a);
+    CcTerms T = cc_mv_terms(a, A);
+    CcTerms Rv = cc_terms_map(a, &T, CC_REVERSE, 0);
+    CcTerms N = cc_mv_mul_terms(a, &T, &Rv, CC_GEOMETRIC);
+    ExprIndex r = INVALID_INDEX;
+    if (N.n == 1 && N.m[0] == 0) {
+        ExprIndex ninv = cc_simplify_pow(a, N.c[0], cc_push_num_si(a, -1, 1));
+        CcTerms R = {NULL, NULL, 0, 0};
+        for (size_t k = 0; k < Rv.n; k++) {
+            ExprIndex fs[2];
+            fs[0] = Rv.c[k];
+            fs[1] = ninv;
+            cc_terms_push(&R, cc_expand_product(a, fs, 2), Rv.m[k]);
+        }
+        r = cc_mv_build(a, &R);
+        cc_terms_free(&R);
+    }
+    cc_terms_free(&T);
+    cc_terms_free(&Rv);
+    cc_terms_free(&N);
+    return expr_keep(a, mark, r);
+}
+
+static ExprIndex cc_mv_power(ExprArena* a, ExprIndex B, ExprIndex X) {
+    if (cc_is_mv(a, X)) cc_die("cannot raise to a multivector power");
+    long n;
+    if (!cc_small_int(a, X, &n)) cc_die("multivector powers need an integer exponent");
+    if (n < 0) {
+        B = cc_mv_inverse(a, B);
+        if (B == INVALID_INDEX) cc_die("negative power of a multivector without a scalar A ~A");
+        n = -n;
+    }
+    CcTerms base = cc_mv_terms(a, B), acc = {NULL, NULL, 0, 0};
+    cc_terms_push(&acc, cc_push_num_si(a, 1, 1), 0);
+    while (n > 0) { // binary powering
+        if (n & 1) {
+            CcTerms t = cc_mv_mul_terms(a, &acc, &base, CC_GEOMETRIC);
+            cc_terms_free(&acc);
+            acc = t;
+        }
+        n >>= 1;
+        if (n) {
+            CcTerms t = cc_mv_mul_terms(a, &base, &base, CC_GEOMETRIC);
+            cc_terms_free(&base);
+            base = t;
+        }
+    }
+    ExprIndex r = cc_mv_build(a, &acc);
+    cc_terms_free(&acc);
+    cc_terms_free(&base);
+    return r;
+}
+
+// Push f(c) simplified and expanded.
+static ExprIndex cc_fn(ExprArena* a, FuncType f, ExprIndex c) {
+    expr_copy(a, c);
+    return cc_expand(a, cc_simplify(a, cc_push_node(a, EXPR_FUNC, f)));
+}
+
+// Push (exp(c) + sign * exp(-c)) / 2, i.e. cosh (sign = 1) or sinh (sign = -1).
+static ExprIndex cc_cosh_sinh(ExprArena* a, ExprIndex c, long sign) {
+    cc_push_num_si(a, 1, 2);
+    expr_copy(a, c);
+    cc_push_node(a, EXPR_FUNC, FUNC_EXP);
+    cc_push_node(a, EXPR_MUL, 2);
+    cc_push_num_si(a, sign, 2);
+    cc_push_num_si(a, -1, 1);
+    expr_copy(a, c);
+    cc_push_node(a, EXPR_MUL, 2);
+    cc_push_node(a, EXPR_FUNC, FUNC_EXP);
+    cc_push_node(a, EXPR_MUL, 2);
+    return cc_expand(a, cc_simplify(a, cc_push_node(a, EXPR_ADD, 2)));
+}
+
+// exp(s + A) = exp(s) exp(A) for scalar s, when A squares to a scalar:
+// A = c B for one blade B, or A^2 a number.
+static ExprIndex cc_mv_exp(ExprArena* a, ExprIndex X) {
+    CcTerms T = cc_mv_terms(a, X), O = {NULL, NULL, 0, 0}, R = {NULL, NULL, 0, 0};
+    ExprIndex s0 = INVALID_INDEX;
+    for (size_t k = 0; k < T.n; k++) {
+        if (T.m[k] == 0) s0 = T.c[k];
+        else cc_terms_push(&O, T.c[k], T.m[k]);
+    }
+    if (O.n == 1) {
+        ExprIndex c = O.c[0];
+        uint32_t B = O.m[0], o;
+        int sq = cc_blade_mul(a, B, B, CC_GEOMETRIC, &o);
+        if (sq < 0) { // B^2 = -1: rotation
+            cc_terms_push(&R, cc_fn(a, FUNC_COS, c), 0);
+            cc_terms_push(&R, cc_fn(a, FUNC_SIN, c), B);
+        } else if (sq == 0) { // B^2 = 0: translation
+            cc_terms_push(&R, cc_push_num_si(a, 1, 1), 0);
+            cc_terms_push(&R, c, B);
+        } else { // B^2 = 1: boost
+            cc_terms_push(&R, cc_cosh_sinh(a, c, 1), 0);
+            cc_terms_push(&R, cc_cosh_sinh(a, c, -1), B);
+        }
+    } else {
+        CcTerms A2 = cc_mv_mul_terms(a, &O, &O, CC_GEOMETRIC);
+        if (A2.n > 1 || (A2.n == 1 && A2.m[0] != 0))
+            cc_die("exp(): the non-scalar part must square to a scalar");
+        if (A2.n == 0) { // nilpotent: exp(A) = 1 + A
+            cc_terms_push(&R, cc_push_num_si(a, 1, 1), 0);
+            for (size_t k = 0; k < O.n; k++) cc_terms_push(&R, O.c[k], O.m[k]);
+        } else {
+            ExprIndex sg = A2.c[0];
+            if (!cc_is(a, sg, EXPR_NUMBER)) {
+                fprintf(stderr, "cymcalc: exp(): cannot tell the sign of A^2 = ");
+                expr_fprint(stderr, a, sg);
+                fprintf(stderr, "\n");
+                exit(1);
+            }
+            int sign = mpq_sgn(*cc_num(a, sg));
+            uint32_t slot = cc_new_num(a);
+            mpq_abs(cc_numslot(a, slot), *cc_num(a, sg));
+            ExprIndex absg = cc_push_node(a, EXPR_NUMBER, slot);
+            ExprIndex theta = cc_simplify_pow(a, absg, cc_push_num_si(a, 1, 2));
+            ExprIndex c0 = sign < 0 ? cc_fn(a, FUNC_COS, theta) : cc_cosh_sinh(a, theta, 1);
+            ExprIndex fs[2];
+            fs[0] = sign < 0 ? cc_fn(a, FUNC_SIN, theta) : cc_cosh_sinh(a, theta, -1);
+            fs[1] = cc_simplify_pow(a, theta, cc_push_num_si(a, -1, 1));
+            ExprIndex k0 = cc_expand_product(a, fs, 2); // sin(t)/t or sinh(t)/t
+            cc_terms_push(&R, c0, 0);
+            for (size_t k = 0; k < O.n; k++) {
+                fs[0] = k0;
+                fs[1] = O.c[k];
+                cc_terms_push(&R, cc_expand_product(a, fs, 2), O.m[k]);
+            }
+        }
+        cc_terms_free(&A2);
+    }
+    if (s0 != INVALID_INDEX) {
+        ExprIndex e = cc_fn(a, FUNC_EXP, s0);
+        for (size_t k = 0; k < R.n; k++) {
+            ExprIndex fs[2];
+            fs[0] = e;
+            fs[1] = R.c[k];
+            R.c[k] = cc_expand_product(a, fs, 2);
+        }
+    }
+    CcTerms C = cc_mv_collect(a, &R);
+    ExprIndex r = cc_mv_build(a, &C);
+    cc_terms_free(&T);
+    cc_terms_free(&O);
+    cc_terms_free(&R);
+    cc_terms_free(&C);
+    return r;
+}
+
+// d/dx or ∫ dx coefficient by coefficient; a coefficient without a rule stays
+// as an unevaluated d/dx(...) or ∫(...)dx.
+static ExprIndex cc_mv_calculus(ExprArena* a, ExprIndex A, const char* var, bool diff) {
+    CcTerms T = cc_mv_terms(a, A), R = {NULL, NULL, 0, 0};
+    for (size_t k = 0; k < T.n; k++) {
+        size_t m = expr_mark(a);
+        ExprIndex d = diff ? cc_diff(a, T.c[k], var) : cc_int(a, T.c[k], var);
+        if (d == INVALID_INDEX) {
+            expr_reset(a, m);
+            expr_copy(a, T.c[k]);
+            d = cc_push_node(a, diff ? EXPR_DIFF : EXPR_INT, cc_new_sym(a, var));
+        } else {
+            d = cc_expand(a, cc_simplify(a, d));
+        }
+        cc_terms_push(&R, d, T.m[k]);
+    }
+    CcTerms C = cc_mv_collect(a, &R);
+    ExprIndex r = cc_mv_build(a, &C);
+    cc_terms_free(&T);
+    cc_terms_free(&R);
+    cc_terms_free(&C);
+    return r;
+}
+
+//-----------------------------------------------
+// Public geometric algebra API
+//-----------------------------------------------
+
+void expr_ga_algebra(ExprArena* a, const char* metric, int first_index) {
+    size_t n = strlen(metric);
+    if (n == 0 || n > 32) cc_die("expr_ga_algebra: between 1 and 32 basis vectors");
+    uint32_t neg = 0, null = 0;
+    for (size_t k = 0; k < n; k++) {
+        if (metric[k] == '-') neg |= 1u << k;
+        else if (metric[k] == '0') null |= 1u << k;
+        else if (metric[k] != '+') cc_die("expr_ga_algebra: metric characters are '+', '-' and '0'");
+    }
+    a->ga_neg = neg;
+    a->ga_null = null;
+    a->ga_dim = (uint32_t)n;
+    a->ga_first = first_index;
+}
+
+ExprIndex expr_ga_blade(ExprArena* a, uint32_t mask) {
+    if (a->ga_dim && a->ga_dim < 32 && (mask >> a->ga_dim)) cc_die("expr_ga_blade: blade outside the algebra");
+    if (!mask) return cc_push_num_si(a, 1, 1);
+    return cc_push_node(a, EXPR_BLADE, mask);
+}
+
+ExprIndex expr_ga_basis(ExprArena* a, int index) {
+    int first = a->ga_dim ? a->ga_first : 1;
+    long k = (long)index - first;
+    if (k < 0 || k >= (a->ga_dim ? (long)a->ga_dim : 32)) cc_die("expr_ga_basis: index outside the algebra");
+    return expr_ga_blade(a, 1u << k);
+}
+
+ExprIndex expr_ga_pseudoscalar(ExprArena* a) {
+    return expr_ga_blade(a, cc_ga_full(a, "expr_ga_pseudoscalar"));
+}
+
+bool expr_is_multivector(const ExprArena* a, ExprIndex e) {
+    return e != INVALID_INDEX && e < a->used && cc_is_mv(a, e);
+}
+
+// Simplify an argument that must be a scalar or a multivector.
+static ExprIndex cc_ga_arg(ExprArena* a, ExprIndex A, const char* who) {
+    ExprIndex s = cc_simplify(a, A);
+    if (cc_is(a, s, EXPR_MATRIX)) {
+        fprintf(stderr, "cymcalc: %s: expected a multivector, got a matrix\n", who);
+        exit(1);
+    }
+    return s;
+}
+
+static ExprIndex cc_ga_binary(ExprArena* a, ExprIndex A, ExprIndex B, int rule, const char* who) {
+    if (A == INVALID_INDEX || B == INVALID_INDEX) return INVALID_INDEX;
+    size_t mark = expr_mark(a);
+    ExprIndex sa = cc_ga_arg(a, A, who), sb = cc_ga_arg(a, B, who);
+    CcTerms T = cc_mv_terms(a, sa), U = cc_mv_terms(a, sb);
+    CcTerms R = cc_mv_mul_terms(a, &T, &U, rule);
+    ExprIndex r = cc_mv_build(a, &R);
+    cc_terms_free(&T);
+    cc_terms_free(&U);
+    cc_terms_free(&R);
+    return cc_finish(a, mark, r);
+}
+
+ExprIndex expr_ga_wedge(ExprArena* a, ExprIndex A, ExprIndex B) {
+    return cc_ga_binary(a, A, B, CC_WEDGE, "expr_ga_wedge");
+}
+
+ExprIndex expr_ga_lcontract(ExprArena* a, ExprIndex A, ExprIndex B) {
+    return cc_ga_binary(a, A, B, CC_LCONTRACT, "expr_ga_lcontract");
+}
+
+ExprIndex expr_ga_scalar_product(ExprArena* a, ExprIndex A, ExprIndex B) {
+    return cc_ga_binary(a, A, B, CC_SCALAR, "expr_ga_scalar_product");
+}
+
+// Right complement: B ^ comp(B) = I for every basis blade B.
+static CcTerms cc_complement(ExprArena* a, const CcTerms* T, uint32_t full, bool inverse) {
+    CcTerms R = {NULL, NULL, 0, 0};
+    for (size_t k = 0; k < T->n; k++) {
+        uint32_t m = T->m[k], u = full ^ m;
+        int s = inverse ? cc_reorder_sign(u, m) : cc_reorder_sign(m, u);
+        ExprIndex c = T->c[k];
+        if (s < 0) {
+            ExprIndex fs[2];
+            fs[0] = cc_push_num_si(a, -1, 1);
+            fs[1] = c;
+            c = cc_expand_product(a, fs, 2);
+        }
+        cc_terms_push(&R, c, u);
+    }
+    CcTerms C = cc_mv_collect(a, &R); // re-sort: complements reverse the blade order
+    cc_terms_free(&R);
+    return C;
+}
+
+ExprIndex expr_ga_regressive(ExprArena* a, ExprIndex A, ExprIndex B) {
+    if (A == INVALID_INDEX || B == INVALID_INDEX) return INVALID_INDEX;
+    size_t mark = expr_mark(a);
+    uint32_t full = cc_ga_full(a, "expr_ga_regressive");
+    ExprIndex sa = cc_ga_arg(a, A, "expr_ga_regressive"), sb = cc_ga_arg(a, B, "expr_ga_regressive");
+    CcTerms T = cc_mv_terms(a, sa), U = cc_mv_terms(a, sb);
+    CcTerms Tc = cc_complement(a, &T, full, false), Uc = cc_complement(a, &U, full, false);
+    CcTerms W = cc_mv_mul_terms(a, &Tc, &Uc, CC_WEDGE);
+    CcTerms R = cc_complement(a, &W, full, true);
+    ExprIndex r = cc_mv_build(a, &R);
+    cc_terms_free(&T);
+    cc_terms_free(&U);
+    cc_terms_free(&Tc);
+    cc_terms_free(&Uc);
+    cc_terms_free(&W);
+    cc_terms_free(&R);
+    return cc_finish(a, mark, r);
+}
+
+static ExprIndex cc_ga_map(ExprArena* a, ExprIndex A, int op, uint32_t grade, const char* who) {
+    if (A == INVALID_INDEX) return INVALID_INDEX;
+    size_t mark = expr_mark(a);
+    CcTerms T = cc_mv_terms(a, cc_ga_arg(a, A, who));
+    CcTerms R = cc_terms_map(a, &T, op, grade);
+    ExprIndex r = cc_mv_build(a, &R);
+    cc_terms_free(&T);
+    cc_terms_free(&R);
+    return cc_finish(a, mark, r);
+}
+
+ExprIndex expr_ga_grade(ExprArena* a, ExprIndex A, uint32_t k) {
+    return cc_ga_map(a, A, CC_GRADE, k, "expr_ga_grade");
+}
+
+ExprIndex expr_ga_reverse(ExprArena* a, ExprIndex A) {
+    return cc_ga_map(a, A, CC_REVERSE, 0, "expr_ga_reverse");
+}
+
+ExprIndex expr_ga_involute(ExprArena* a, ExprIndex A) {
+    return cc_ga_map(a, A, CC_INVOLUTE, 0, "expr_ga_involute");
+}
+
+ExprIndex expr_ga_conjugate(ExprArena* a, ExprIndex A) {
+    return cc_ga_map(a, A, CC_CONJUGATE, 0, "expr_ga_conjugate");
+}
+
+ExprIndex expr_ga_dual(ExprArena* a, ExprIndex A) {
+    if (A == INVALID_INDEX) return INVALID_INDEX;
+    size_t mark = expr_mark(a);
+    uint32_t full = cc_ga_full(a, "expr_ga_dual"), o;
+    int sq = cc_blade_mul(a, full, full, CC_GEOMETRIC, &o);
+    if (!sq) cc_die("expr_ga_dual: degenerate metric (I^2 = 0); use expr_ga_regressive for joins");
+    CcTerms T = cc_mv_terms(a, cc_ga_arg(a, A, "expr_ga_dual")), U = {NULL, NULL, 0, 0};
+    cc_terms_push(&U, cc_push_num_si(a, sq, 1), full); // I^-1 = I / I^2
+    CcTerms R = cc_mv_mul_terms(a, &T, &U, CC_GEOMETRIC);
+    ExprIndex r = cc_mv_build(a, &R);
+    cc_terms_free(&T);
+    cc_terms_free(&U);
+    cc_terms_free(&R);
+    return cc_finish(a, mark, r);
+}
+
+ExprIndex expr_ga_norm2(ExprArena* a, ExprIndex A) {
+    if (A == INVALID_INDEX) return INVALID_INDEX;
+    size_t mark = expr_mark(a);
+    CcTerms T = cc_mv_terms(a, cc_ga_arg(a, A, "expr_ga_norm2"));
+    CcTerms Rv = cc_terms_map(a, &T, CC_REVERSE, 0);
+    CcTerms N = cc_mv_mul_terms(a, &T, &Rv, CC_SCALAR);
+    ExprIndex r = cc_mv_build(a, &N);
+    cc_terms_free(&T);
+    cc_terms_free(&Rv);
+    cc_terms_free(&N);
+    return cc_finish(a, mark, r);
+}
+
+ExprIndex expr_ga_inverse(ExprArena* a, ExprIndex A) {
+    if (A == INVALID_INDEX) return INVALID_INDEX;
+    size_t mark = expr_mark(a);
+    return cc_finish(a, mark, cc_mv_inverse(a, cc_ga_arg(a, A, "expr_ga_inverse")));
+}
+
+ExprIndex expr_ga_sandwich(ExprArena* a, ExprIndex R, ExprIndex X) {
+    if (R == INVALID_INDEX || X == INVALID_INDEX) return INVALID_INDEX;
+    size_t mark = expr_mark(a);
+    CcTerms T = cc_mv_terms(a, cc_ga_arg(a, R, "expr_ga_sandwich"));
+    CcTerms U = cc_mv_terms(a, cc_ga_arg(a, X, "expr_ga_sandwich"));
+    CcTerms Rv = cc_terms_map(a, &T, CC_REVERSE, 0);
+    CcTerms P = cc_mv_mul_terms(a, &T, &U, CC_GEOMETRIC);
+    CcTerms Q = cc_mv_mul_terms(a, &P, &Rv, CC_GEOMETRIC);
+    ExprIndex r = cc_mv_build(a, &Q);
+    cc_terms_free(&T);
+    cc_terms_free(&U);
+    cc_terms_free(&Rv);
+    cc_terms_free(&P);
+    cc_terms_free(&Q);
+    return cc_finish(a, mark, r);
+}
+
+ExprIndex expr_ga_component(ExprArena* a, ExprIndex A, uint32_t mask) {
+    if (A == INVALID_INDEX) return INVALID_INDEX;
+    size_t mark = expr_mark(a);
+    CcTerms T = cc_mv_terms(a, cc_ga_arg(a, A, "expr_ga_component"));
+    ExprIndex r = INVALID_INDEX;
+    for (size_t k = 0; k < T.n && r == INVALID_INDEX; k++)
+        if (T.m[k] == mask) r = T.c[k];
+    if (r == INVALID_INDEX) r = cc_push_num_si(a, 0, 1);
+    cc_terms_free(&T);
+    return cc_finish(a, mark, r);
+}
+
+ExprIndex expr_ga_from_vector(ExprArena* a, ExprIndex v) {
+    if (v == INVALID_INDEX) return INVALID_INDEX;
+    size_t mark = expr_mark(a);
+    ExprIndex sv = cc_matrix_arg(a, v, "expr_ga_from_vector");
+    uint32_t n = cc_vector_len(a, sv, "expr_ga_from_vector");
+    if (n > (a->ga_dim ? a->ga_dim : 32)) cc_die("expr_ga_from_vector: vector longer than the algebra");
+    ExprIndex* ent = cc_entries(a, sv);
+    CcTerms T = {NULL, NULL, 0, 0};
+    for (uint32_t k = 0; k < n; k++) cc_terms_push(&T, cc_expand(a, ent[k]), 1u << k);
+    CcTerms R = cc_mv_collect(a, &T);
+    ExprIndex r = cc_mv_build(a, &R);
+    free(ent);
+    cc_terms_free(&T);
+    cc_terms_free(&R);
+    return cc_finish(a, mark, r);
+}
+
+ExprIndex expr_ga_to_vector(ExprArena* a, ExprIndex A) {
+    if (A == INVALID_INDEX) return INVALID_INDEX;
+    size_t mark = expr_mark(a);
+    cc_ga_full(a, "expr_ga_to_vector");
+    CcTerms T = cc_mv_terms(a, cc_ga_arg(a, A, "expr_ga_to_vector"));
+    for (uint32_t k = 0; k < a->ga_dim; k++) {
+        ExprIndex c = INVALID_INDEX;
+        for (size_t j = 0; j < T.n && c == INVALID_INDEX; j++)
+            if (T.m[j] == (1u << k)) c = T.c[j];
+        if (c == INVALID_INDEX) cc_push_num_si(a, 0, 1);
+        else expr_copy(a, c);
+    }
+    cc_terms_free(&T);
+    return cc_finish(a, mark, cc_push_node(a, EXPR_MATRIX, CC_MAT_CTX(a->ga_dim, 1)));
 }
 
 #endif // CYMCALC_IMPLEMENTATION

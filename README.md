@@ -109,4 +109,36 @@ hessian(x^2 y + sin(y), [x; y])       -> [(2 * y), (2 * x); (2 * x), (-1 * sin(y
 ```
 Entries of a symbolic inverse are not reduced to a common denominator, so `M * inverse(M)` only becomes the identity once numbers are substituted. See `examples/linear_algebra.c`.
 
+# Geometric algebra
+Basis blades are leaves on the stack, so a multivector is an ordinary expression such as `x*e1 + y*e12`. Pick the algebra with a metric string, one character per basis vector, and the index of the first one:
+```c
+expr_ga_algebra(&a, "+++", 1);    // 3D Euclidean: e1, e2, e3
+expr_ga_algebra(&a, "0++", 0);    // 2D projective (PGA): e0^2 = 0
+expr_ga_algebra(&a, "+---", 0);   // spacetime algebra
+expr_ga_algebra(&a, "++++-", 1);  // 3D conformal
+```
+`expr_mul` + `expr_simplify` is the geometric product: scalars commute, blades multiply in order. The result has one term per blade, with expanded coefficients:
+```c
+expr_ga_basis(&a, 2); expr_ga_basis(&a, 1);
+expr_simplify(&a, expr_mul(&a, 2));   // (-1 * e12)
+```
+`expr_pow` takes integer powers, negative ones through the inverse. `exp` works on a scalar plus one blade multiple, or on any multivector whose non-scalar part squares to a number, which covers rotors, boosts and translators. `d/dx` and `∫ dx` act on each coefficient.
+
+| | |
+|---|---|
+| `expr_ga_wedge`, `expr_ga_lcontract`, `expr_ga_scalar_product` | outer product, left contraction, scalar part of the product |
+| `expr_ga_regressive` | `A v B` through complements, so it needs no metric and works in PGA |
+| `expr_ga_grade`, `expr_ga_reverse`, `expr_ga_involute`, `expr_ga_conjugate` | |
+| `expr_ga_dual` | `A I^-1`, for non-degenerate metrics |
+| `expr_ga_norm2`, `expr_ga_inverse`, `expr_ga_sandwich` | `<A ~A>`, `~A / (A ~A)`, `R X ~R` |
+| `expr_ga_component`, `expr_ga_from_vector`, `expr_ga_to_vector` | read a coefficient; convert to and from matrix vectors |
+
+```
+u ^ v ^ w                        -> det[u; v; w] * e123
+dual(u ^ v)                      -> the cross product u x v
+exp(-theta/2 e12) e1 ~(...)      -> ((cos(theta/2)^2 - sin(theta/2)^2) e1 + 2 cos(theta/2) sin(theta/2) e2)
+(1, 0) v (0, 1) in 2D PGA        -> (e0 + (-1 * e1) + (-1 * e2))     the line x + y = 1
+```
+See `examples/geometric_algebra.c`.
+
 Other operations: `expr_simplify`, `expr_expand`, `expr_compare` (the canonical order), `expr_differentiate`, `expr_integrate`, `expr_substitute`, `expr_eval_numeric`, `expr_equal`, `expr_print`, `expr_to_string`, `expr_print_tree` and `expr_print_stack`. `expr_differentiate` and `expr_integrate` return `INVALID_INDEX` and leave the stack unchanged when no rule applies. See `examples/` for more.
