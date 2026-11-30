@@ -141,4 +141,18 @@ exp(-theta/2 e12) e1 ~(...)      -> ((cos(theta/2)^2 - sin(theta/2)^2) e1 + 2 co
 ```
 See `examples/geometric_algebra.c`.
 
+# Coming from Mathematica
+`examples/rsrg_ising.c` ports a Mathematica notebook cell by cell: a real-space renormalization of the 1D Ising chain, from the decimation and the solved recursion relations down to the heat capacity. The pieces it uses:
+
+| Mathematica | cymcalc |
+|---|---|
+| `e /. x -> v`, `e /. {x -> v, y -> w}` | `expr_replace`, `expr_replace_all` (simultaneous; then `expr_simplify`) |
+| `N[e /. {x -> 0.2, y -> 0}]` | `expr_eval_numeric_vars` |
+| `Solve[{eq1, eq2}, {x, y}]` for linear equations | `expr_solve_linear`, with each equation written as `lhs - rhs` |
+| Listable `v w`, `Exp[v]`, `Total[v]` | `expr_hadamard`, `expr_elementwise`, `expr_total` |
+| `Simplify[a - b] == 0` for polynomials | `expr_expand(a - b)` gives `0` |
+| `E^a E^b` | `exp(a) * exp(b)` simplifies to `exp(a + b)` |
+
+The port reproduces the notebook's heat capacity table to within 1e-7 (median 3e-9). That is the size of the finite-difference noise in the original, which differs from the exact `sech(1/T)^2 / T^2` by as much.
+
 Other operations: `expr_simplify`, `expr_expand`, `expr_compare` (the canonical order), `expr_differentiate`, `expr_integrate`, `expr_substitute`, `expr_eval_numeric`, `expr_equal`, `expr_print`, `expr_to_string`, `expr_print_tree` and `expr_print_stack`. `expr_differentiate` and `expr_integrate` return `INVALID_INDEX` and leave the stack unchanged when no rule applies. See `examples/` for more.
