@@ -2,6 +2,7 @@
 #define CYMCALC_H
 
 #include <gmp.h>
+#include <float.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -52,7 +53,9 @@ typedef enum {
     EXPR_DIFF,   // ctx = slot in arena->syms (variable), 1 operand
     EXPR_INT,    // ctx = slot in arena->syms (variable), 1 operand
     EXPR_MATRIX, // ctx = rows << 16 | cols, rows*cols operands in row-major order
-    EXPR_BLADE   // ctx = bitmask of basis vectors (geometric algebra), no operands
+    EXPR_BLADE,  // ctx = bitmask of basis vectors (geometric algebra), no operands
+    EXPR_GAUSS   // ctx = slot in arena->syms (bound variable z), 2 operands [q f]:
+                 // the expectation of f over z ~ N(0, q)
 } ExprType;
 
 // Supported functions
@@ -60,7 +63,14 @@ typedef enum {
     FUNC_SIN,
     FUNC_COS,
     FUNC_EXP,
-    FUNC_LOG
+    FUNC_LOG,
+    FUNC_TANH,
+    FUNC_ERF,
+    FUNC_ASIN,
+    FUNC_ACOS,
+    FUNC_RELU, // max(0, x)
+    FUNC_STEP, // Heaviside step, 1/2 at 0; d/dx relu = step
+    FUNC_DELTA // Dirac delta, d/dx step = delta; integrated only in closed form
 } FuncType;
 
 typedef size_t ExprIndex;
@@ -112,6 +122,7 @@ typedef struct {
 ExprIndex expr_number(ExprArena* arena, const char* num_str);
 ExprIndex expr_number_mpq(ExprArena* arena, const mpq_t value);
 ExprIndex expr_symbol(ExprArena* arena, const char* name);
+ExprIndex expr_pi(ExprArena* arena); // the symbol "pi", which numeric evaluation reads as 3.14159...
 
 // Operators: consume operands from the top of the stack
 ExprIndex expr_add(ExprArena* arena, uint32_t arity);
@@ -125,6 +136,9 @@ ExprIndex expr_neg(ExprArena* arena);                 // [a]       -> a * -1
 // Calculus operators (unevaluated until simplified)
 ExprIndex expr_diff(ExprArena* arena, const char* var); // [f] -> d/dvar(f)
 ExprIndex expr_int(ExprArena* arena, const char* var);  // [f] -> ∫(f)dvar
+// [q f] -> E[var ~ N(0, q)](f), the Gaussian expectation of f over var, which
+// is bound inside f. The continuous analogue of a trace over spins.
+ExprIndex expr_gauss(ExprArena* arena, const char* var);
 
 //-----------------------------------------------
 // Vectors and matrices
@@ -247,6 +261,18 @@ ExprIndex expr_expand(ExprArena* arena, ExprIndex e);
 ExprIndex expr_differentiate(ExprArena* arena, ExprIndex e, const char* var);
 ExprIndex expr_integrate(ExprArena* arena, ExprIndex e, const char* var);
 
+// Gaussian expectations, evaluated like expr_simplify does: in closed form
+// where a rule applies, otherwise kept as an expectation node (which
+// expr_eval_numeric integrates by quadrature).
+//   expr_expectation:  E[var ~ N(0, q)](f)
+//   expr_expectation2: E over (z1, z2) jointly Gaussian with mean 0 and
+//                      covariance [[q11, q12], [q12, q22]] (q11 != 0), written
+//                      as nested one-dimensional expectations:
+//                      z2 = (q12/q11) z1 + w, w ~ N(0, q22 - q12^2/q11).
+ExprIndex expr_expectation(ExprArena* arena, ExprIndex f, const char* var, ExprIndex q);
+ExprIndex expr_expectation2(ExprArena* arena, ExprIndex f, const char* z1, const char* z2,
+                            ExprIndex q11, ExprIndex q12, ExprIndex q22);
+
 // Substitute symbol -> number.
 ExprIndex expr_substitute(ExprArena* arena, ExprIndex e, const char* symbol, const char* value_str);
 // Replace symbols by expressions (like Mathematica's /.). expr_replace_all
@@ -265,6 +291,11 @@ double expr_eval_numeric(const ExprArena* arena, ExprIndex e);
 // Evaluate with symbols bound to doubles, like N[e /. {x -> 0.2}].
 double expr_eval_numeric_vars(const ExprArena* arena, ExprIndex e,
                               const char** symbols, const double* values, size_t n);
+// A root of e in var on [lo, hi], where e changes sign, by Brent's method;
+// other symbols are bound as in expr_eval_numeric_vars. Like FindRoot.
+// Returns NAN (with a message) when e does not change sign on the bracket.
+double expr_nsolve(const ExprArena* arena, ExprIndex e, const char* var, double lo, double hi,
+                   const char** symbols, const double* values, size_t n);
 
 //-----------------------------------------------
 // Printing
@@ -296,7 +327,7 @@ static void cc_die(const char* msg) {
 }
 
 static bool cc_has_sym(ExprType t) {
-    return t == EXPR_SYMBOL || t == EXPR_DIFF || t == EXPR_INT;
+    return t == EXPR_SYMBOL || t == EXPR_DIFF || t == EXPR_INT || t == EXPR_GAUSS;
 }
 
 #define CC_CHUNK_MASK (CYMCALC_CHUNK_SIZE - 1)
@@ -387,6 +418,20 @@ static bool cc_contains(const ExprArena* a, ExprIndex i, ExprType t, const char*
     for (ExprIndex k = expr_start(a, i); k <= i; k++)
         if (cc_is(a, k, t) && (!name || strcmp(cc_sym(a, k), name) == 0)) return true;
     return false;
+}
+
+// Is the slice of i free of the symbol var? Occurrences bound by an
+// expectation over var don't count; an indefinite integral over var does.
+static bool cc_free_of(const ExprArena* a, ExprIndex i, const char* var) {
+    ExprIndex s = expr_start(a, i);
+    for (ExprIndex k = i;;) {
+        const Expr* e = cc_node(a, k);
+        bool named = cc_has_sym(e->type) && strcmp(cc_sym(a, k), var) == 0;
+        if (named && (e->type == EXPR_SYMBOL || e->type == EXPR_INT)) return false;
+        ExprIndex from = named && e->type == EXPR_GAUSS ? expr_start(a, k - 1) : k; // skip the body
+        if (from == s) return true;
+        k = from - 1;
+    }
 }
 
 // Operand roots of node i, in order. Uses `buf` when it fits, else the heap;
@@ -655,6 +700,7 @@ uint32_t expr_arity(const ExprArena* a, ExprIndex idx) {
         case EXPR_FUNC:
         case EXPR_DIFF:
         case EXPR_INT:    return 1;
+        case EXPR_GAUSS:  return 2;
         case EXPR_MATRIX: return (e->ctx >> 16) * (e->ctx & 0xFFFFu);
     }
     return 0;
@@ -744,6 +790,10 @@ ExprIndex expr_number_mpq(ExprArena* a, const mpq_t value) {
     return cc_push_node(a, EXPR_NUMBER, slot);
 }
 
+ExprIndex expr_pi(ExprArena* a) {
+    return expr_symbol(a, "pi");
+}
+
 ExprIndex expr_symbol(ExprArena* a, const char* name) {
     return cc_push_node(a, EXPR_SYMBOL, cc_new_sym(a, name));
 }
@@ -768,7 +818,14 @@ ExprIndex expr_func(ExprArena* a, FuncType f) {
         case FUNC_SIN:
         case FUNC_COS:
         case FUNC_EXP:
-        case FUNC_LOG: break;
+        case FUNC_LOG:
+        case FUNC_TANH:
+        case FUNC_ERF:
+        case FUNC_ASIN:
+        case FUNC_ACOS:
+        case FUNC_RELU:
+        case FUNC_STEP:
+        case FUNC_DELTA: break;
         default:
             fprintf(stderr, "Unknown function type: %d\n", (int)f);
             exit(1);
@@ -805,6 +862,11 @@ ExprIndex expr_diff(ExprArena* a, const char* var) {
 ExprIndex expr_int(ExprArena* a, const char* var) {
     cc_require_operands(a, 1, "expr_int");
     return cc_push_node(a, EXPR_INT, cc_new_sym(a, var));
+}
+
+ExprIndex expr_gauss(ExprArena* a, const char* var) {
+    cc_require_operands(a, 2, "expr_gauss");
+    return cc_push_node(a, EXPR_GAUSS, cc_new_sym(a, var));
 }
 
 //-----------------------------------------------
@@ -845,6 +907,13 @@ static const char* func_type_name(FuncType f) {
         case FUNC_COS: return "cos";
         case FUNC_EXP: return "exp";
         case FUNC_LOG: return "log";
+        case FUNC_TANH: return "tanh";
+        case FUNC_ERF: return "erf";
+        case FUNC_ASIN: return "asin";
+        case FUNC_ACOS: return "acos";
+        case FUNC_RELU: return "relu";
+        case FUNC_STEP: return "step";
+        case FUNC_DELTA: return "delta";
         default:       return "unknown_func";
     }
 }
@@ -905,6 +974,15 @@ static void cc_write(const ExprArena* a, ExprIndex i, CcStr* s) {
             cc_write(a, i - 1, s);
             cc_str_put(s, ")d");
             cc_str_put(s, (*cc_symslot(a, e->ctx)));
+            break;
+        case EXPR_GAUSS: // E[z ~ N(0, q)](f)
+            cc_str_put(s, "E[");
+            cc_str_put(s, (*cc_symslot(a, e->ctx)));
+            cc_str_put(s, " ~ N(0, ");
+            cc_write(a, expr_start(a, i - 1) - 1, s);
+            cc_str_put(s, ")](");
+            cc_write(a, i - 1, s);
+            cc_str_put(s, ")");
             break;
         case EXPR_BLADE: { // e12, or e1_10 when an index is outside 0..9
             int first = a->ga_dim ? a->ga_first : 1;
@@ -976,6 +1054,7 @@ static void cc_label(const ExprArena* a, ExprIndex i, char* buf, size_t n) {
         case EXPR_MATRIX: snprintf(buf, n, "MATRIX %ux%u", e->ctx >> 16, e->ctx & 0xFFFFu); break;
         case EXPR_BLADE:  snprintf(buf, n, "BLADE mask 0x%x", e->ctx); break;
         case EXPR_INT:    snprintf(buf, n, "INTEGRAL w.r.t. %s", (*cc_symslot(a, e->ctx))); break;
+        case EXPR_GAUSS:  snprintf(buf, n, "EXPECTATION over %s ~ N(0, q)", (*cc_symslot(a, e->ctx))); break;
         default:          snprintf(buf, n, "???"); break;
     }
 }
@@ -1013,44 +1092,75 @@ void expr_print_stack(const ExprArena* a) {
 // Substitution and numeric evaluation
 //-----------------------------------------------
 
+static ExprIndex cc_replace(ExprArena* a, ExprIndex root, const char** names, const ExprIndex* values, size_t n);
+
 ExprIndex expr_substitute(ExprArena* a, ExprIndex root, const char* symbol, const char* value_str) {
     if (root == INVALID_INDEX) return INVALID_INDEX;
     size_t mark = expr_mark(a);
-    // Leaves map to leaves, so the postfix layout is preserved node for node.
-    ExprIndex s = expr_start(a, root);
-    for (ExprIndex i = s; i <= root; i++) {
-        ExprType t = cc_node(a, i)->type;
-        if (t == EXPR_SYMBOL && strcmp(cc_sym(a, i), symbol) == 0) {
-            expr_number(a, value_str);
-        } else if ((t == EXPR_DIFF || t == EXPR_INT) && strcmp(cc_sym(a, i), symbol) == 0) {
-            fprintf(stderr, "Cannot substitute %s into an unevaluated %s operator over %s; simplify first.\n",
-                    symbol, t == EXPR_DIFF ? "derivative" : "integral", symbol);
-            expr_reset(a, mark);
-            return INVALID_INDEX;
-        } else {
-            Expr e = (*cc_node(a, i));
-            if (t == EXPR_NUMBER) {
-                uint32_t slot = cc_new_num(a);
-                mpq_set(cc_numslot(a, slot), cc_numslot(a, e.ctx));
-                e.ctx = slot;
-            } else if (cc_has_sym(t)) {
-                e.ctx = cc_new_sym(a, (*cc_symslot(a, e.ctx)));
-            }
-            cc_push_node(a, e.type, e.ctx);
+    ExprIndex v = expr_number(a, value_str);
+    return cc_finish(a, mark, cc_replace(a, root, &symbol, &v, 1));
+}
+
+// For the slice [s, root]: table[i - s] = g when node i is the first node of
+// the body of the expectation g, else INVALID_INDEX. NULL when the slice has no
+// expectations. Lets a forward pass over the slice step into binders.
+static ExprIndex* cc_binder_table(const ExprArena* a, ExprIndex s, ExprIndex root) {
+    ExprIndex* t = NULL;
+    for (ExprIndex g = s; g <= root; g++) {
+        if (cc_node(a, g)->type != EXPR_GAUSS) continue;
+        if (!t) {
+            t = (ExprIndex*)cc_alloc(root - s + 1, sizeof(ExprIndex));
+            for (ExprIndex k = 0; k <= root - s; k++) t[k] = INVALID_INDEX;
         }
+        t[expr_start(a, g - 1) - s] = g;
     }
-    return a->used - 1;
+    return t;
 }
 
 static double cc_eval_numeric(const ExprArena* a, ExprIndex root, const char** names,
                               const double* bound, size_t nbound);
+static double cc_eval_gauss(const ExprArena* a, ExprIndex g, double q, const char** names,
+                            const double* bound, size_t nbound);
 
 // Push a copy of root with symbols replaced by expressions, or INVALID_INDEX
 // (stack unchanged) when a replaced symbol is bound by a derivative or integral.
+// Inside an expectation over z the bound z is left alone; a value that would be
+// captured by that z is refused.
 static ExprIndex cc_replace(ExprArena* a, ExprIndex root, const char** names, const ExprIndex* values, size_t n) {
     size_t mark = expr_mark(a);
     ExprIndex s = expr_start(a, root);
+    ExprIndex* binders = cc_binder_table(a, s, root);
     for (ExprIndex i = s; i <= root; i++) {
+        if (binders && binders[i - s] != INVALID_INDEX) {
+            ExprIndex g = binders[i - s];
+            const char* z = cc_sym(a, g);
+            const char** inner = (const char**)cc_alloc(n, sizeof(const char*));
+            ExprIndex* vals = (ExprIndex*)cc_alloc(n, sizeof(ExprIndex));
+            size_t m = 0;
+            bool captured = false;
+            for (size_t k = 0; k < n; k++) {
+                if (strcmp(names[k], z) == 0) continue;
+                if (!cc_free_of(a, values[k], z) && !cc_free_of(a, g - 1, names[k])) captured = true;
+                inner[m] = names[k];
+                vals[m++] = values[k];
+            }
+            ExprIndex body = INVALID_INDEX;
+            if (captured)
+                fprintf(stderr, "Cannot replace into an expectation over %s: the value mentions %s; "
+                                "rename the bound variable first.\n", z, z);
+            else
+                body = m ? cc_replace(a, g - 1, inner, vals, m) : expr_copy(a, g - 1);
+            free(inner);
+            free(vals);
+            if (body == INVALID_INDEX) {
+                free(binders);
+                expr_reset(a, mark);
+                return INVALID_INDEX;
+            }
+            cc_push_node(a, EXPR_GAUSS, cc_new_sym(a, z));
+            i = g;
+            continue;
+        }
         Expr e = *cc_node(a, i);
         size_t k = n;
         if (e.type == EXPR_SYMBOL || e.type == EXPR_DIFF || e.type == EXPR_INT)
@@ -1060,6 +1170,7 @@ static ExprIndex cc_replace(ExprArena* a, ExprIndex root, const char** names, co
         } else if (k < n) {
             fprintf(stderr, "Cannot replace %s inside an unevaluated %s over %s; simplify first.\n",
                     names[k], e.type == EXPR_DIFF ? "derivative" : "integral", names[k]);
+            free(binders);
             expr_reset(a, mark);
             return INVALID_INDEX;
         } else {
@@ -1073,6 +1184,7 @@ static ExprIndex cc_replace(ExprArena* a, ExprIndex root, const char** names, co
             cc_push_node(a, e.type, e.ctx);
         }
     }
+    free(binders);
     return a->used - 1;
 }
 
@@ -1096,19 +1208,38 @@ double expr_eval_numeric_vars(const ExprArena* a, ExprIndex root, const char** n
     return cc_eval_numeric(a, root, names, values, n);
 }
 
+static double cc_eval_rpn(const ExprArena* a, ExprIndex s, ExprIndex root, const ExprIndex* binders,
+                          const char** names, const double* bound, size_t nbound);
+
 static double cc_eval_numeric(const ExprArena* a, ExprIndex root, const char** names,
                               const double* bound, size_t nbound) {
     if (root == INVALID_INDEX || root >= a->used) {
         fprintf(stderr, "expr_eval_numeric called with NULL expression.\n");
         exit(1);
     }
-    // Classic RPN evaluation with a value stack.
     ExprIndex s = expr_start(a, root);
-    double* vals = (double*)malloc((root - s + 1) * sizeof(double));
-    if (!vals) cc_die("out of memory");
+    ExprIndex* binders = cc_binder_table(a, s, root);
+    double r = cc_eval_rpn(a, s, root, binders, names, bound, nbound);
+    free(binders);
+    return r;
+}
+
+// Classic RPN evaluation of the slice [s, root] with a value stack. An
+// expectation's body is integrated as a unit: by the time the pass reaches it,
+// the variance is on top of the value stack.
+static double cc_eval_rpn(const ExprArena* a, ExprIndex s, ExprIndex root, const ExprIndex* binders,
+                          const char** names, const double* bound, size_t nbound) {
+    double small[64]; // integrands are evaluated many times: skip the heap for small ones
+    double* vals = root - s < 64 ? small : (double*)cc_alloc(root - s + 1, sizeof(double));
     size_t top = 0;
 
     for (ExprIndex i = s; i <= root; i++) {
+        if (binders && binders[i - s] != INVALID_INDEX) {
+            ExprIndex g = binders[i - s];
+            vals[top - 1] = cc_eval_gauss(a, g, vals[top - 1], names, bound, nbound);
+            i = g;
+            continue;
+        }
         const Expr* e = cc_node(a, i);
         switch (e->type) {
             case EXPR_NUMBER:
@@ -1118,6 +1249,10 @@ static double cc_eval_numeric(const ExprArena* a, ExprIndex root, const char** n
                 const char* name = *cc_symslot(a, e->ctx);
                 size_t k = 0;
                 while (k < nbound && strcmp(names[k], name) != 0) k++;
+                if (k == nbound && strcmp(name, "pi") == 0) {
+                    vals[top++] = 3.14159265358979323846;
+                    break;
+                }
                 if (k == nbound) {
                     fprintf(stderr, "Cannot evaluate expression with free symbol: %s\n", name);
                     exit(1);
@@ -1153,6 +1288,13 @@ static double cc_eval_numeric(const ExprArena* a, ExprIndex root, const char** n
                     case FUNC_COS: x = cos(x); break;
                     case FUNC_EXP: x = exp(x); break;
                     case FUNC_LOG: x = log(x); break;
+                    case FUNC_TANH: x = tanh(x); break;
+                    case FUNC_ERF: x = erf(x); break;
+                    case FUNC_ASIN: x = asin(x); break;
+                    case FUNC_ACOS: x = acos(x); break;
+                    case FUNC_RELU: x = x > 0 ? x : 0; break;
+                    case FUNC_STEP: x = x > 0 ? 1 : (x < 0 ? 0 : 0.5); break;
+                    case FUNC_DELTA: x = x == 0 ? INFINITY : 0.0; break;
                     default:
                         fprintf(stderr, "Unknown function in expr_eval_numeric.\n");
                         exit(1);
@@ -1177,8 +1319,263 @@ static double cc_eval_numeric(const ExprArena* a, ExprIndex root, const char** n
         }
     }
     double result = vals[0];
-    free(vals);
+    if (vals != small) free(vals);
     return result;
+}
+
+// Gauss-Kronrod 7/15 nodes and weights (QUADPACK).
+static const double cc_gk_x[8] = {
+    0.991455371120812639206854697526329, 0.949107912342758524526189684047851,
+    0.864864423359769072789712788640926, 0.741531185599394439863864773280788,
+    0.586087235467691130294144845693013, 0.405845151377397166906606412076961,
+    0.207784955007898467600689403773245, 0.0};
+static const double cc_gk_wk[8] = {
+    0.022935322010529224963732008058970, 0.063092092629978553290700663189204,
+    0.104790010322250183839876322541518, 0.140653259715525918745189590510238,
+    0.169004726639267902826583426598550, 0.190350578064785409913256402421014,
+    0.204432940075298892414161999234649, 0.209482141084727828012999174891714};
+static const double cc_gk_wg[4] = {
+    0.129484966168869693270611432679082, 0.279705391489276667901467771423780,
+    0.381830050505118944950369775488975, 0.417959183673469387755102040816327};
+
+typedef struct {
+    const ExprArena* a;
+    ExprIndex body, start; // the body's slice
+    ExprIndex* binders;    // its binder table
+    const char** names;    // names[0] is the integration variable
+    double* vals;
+    size_t n;
+    double sd; // standard deviation
+} CcQuad;
+
+// The Gaussian integral over z = sd * t, t >= 0 folded with t <= 0, mapped
+// to s in [0, 1) by t = s / (1 - s).
+static double cc_quad_f(CcQuad* c, double s) {
+    double t = s / (1.0 - s);
+    double w = exp(-0.5 * t * t) * 0.398942280401432677939946059934 / ((1.0 - s) * (1.0 - s));
+    if (w == 0.0) return 0.0;
+    c->vals[0] = c->sd * t;
+    double fp = cc_eval_rpn(c->a, c->start, c->body, c->binders, c->names, c->vals, c->n);
+    c->vals[0] = -c->sd * t;
+    double fm = cc_eval_rpn(c->a, c->start, c->body, c->binders, c->names, c->vals, c->n);
+    return w * (fp + fm);
+}
+
+static double cc_gk15(CcQuad* c, double l, double r, double* err) {
+    double mid = 0.5 * (l + r), h = 0.5 * (r - l);
+    double fc = cc_quad_f(c, mid);
+    double k = fc * cc_gk_wk[7], g = fc * cc_gk_wg[3];
+    for (int j = 0; j < 7; j++) {
+        double x = h * cc_gk_x[j];
+        double f = cc_quad_f(c, mid - x) + cc_quad_f(c, mid + x);
+        k += cc_gk_wk[j] * f;
+        if (j % 2 == 1) g += cc_gk_wg[j / 2] * f;
+    }
+    *err = fabs((k - g) * h);
+    return k * h;
+}
+
+// Points s in (0, 1) where a relu or step in the body (outside nested
+// expectations) has its kink, when the argument is linear in the variable.
+// A kink just inside an interval, before its first node, is invisible to any
+// error estimate, so the quadrature starts with breakpoints at the kinks.
+static int cc_quad_kinks(CcQuad* c, double* cuts, int max) {
+    const ExprArena* a = c->a;
+    int n = 0;
+    ExprIndex s = expr_start(a, c->body);
+    for (ExprIndex k = c->body;;) {
+        const Expr* e = cc_node(a, k);
+        ExprIndex from = e->type == EXPR_GAUSS ? expr_start(a, k - 1) : k; // skip nested bodies
+        if (e->type == EXPR_FUNC && (e->ctx == FUNC_RELU || e->ctx == FUNC_STEP) && n < max) {
+            double f[3];
+            for (int j = 0; j < 3; j++) {
+                c->vals[0] = j - 1.0;
+                f[j] = cc_eval_numeric(a, k - 1, c->names, c->vals, c->n);
+            }
+            double slope = 0.5 * (f[2] - f[0]);
+            double size = fabs(f[0]) + fabs(f[1]) + fabs(f[2]);
+            if (slope != 0.0 && fabs(f[2] - 2.0 * f[1] + f[0]) <= 1e-12 * size) {
+                double t = fabs(f[1] / slope) / c->sd;
+                if (t > 0.0 && isfinite(t)) cuts[n++] = t / (1.0 + t);
+            }
+        }
+        if (from == s) break;
+        k = from - 1;
+    }
+    return n;
+}
+
+static int cc_cmp_double(const void* x, const void* y) {
+    double u = *(const double*)x, v = *(const double*)y;
+    return (u > v) - (u < v);
+}
+
+// Globally adaptive: bisect the piece with the largest error estimate. A
+// piece's value is the Kronrod sum over its two halves, and its error bounds
+// both the Gauss-Kronrod estimates of the halves and the change from the
+// whole-piece rule, so a kink that both rules happen to agree on in one
+// interval still shows.
+typedef struct {
+    double l, r;   // the piece
+    double kl, kr; // Kronrod values on its halves
+    double err;
+} CcQuadPiece;
+
+static void cc_quad_piece(CcQuad* c, double l, double r, double whole, CcQuadPiece* p) {
+    double el, er, m = 0.5 * (l + r);
+    p->l = l;
+    p->r = r;
+    p->kl = cc_gk15(c, l, m, &el);
+    p->kr = cc_gk15(c, m, r, &er);
+    p->err = fmax(fabs(whole - p->kl - p->kr), el + er);
+}
+
+#define CC_QUAD_LIMIT 400
+#define CC_QUAD_KINKS 32
+static double cc_quad(CcQuad* c) {
+    double cuts[CC_QUAD_KINKS + 5] = {0.0, 0.25, 0.5, 0.75, 1.0};
+    int ncut = 5 + cc_quad_kinks(c, cuts + 5, CC_QUAD_KINKS);
+    qsort(cuts, (size_t)ncut, sizeof(double), cc_cmp_double);
+    CcQuadPiece* ps = (CcQuadPiece*)cc_alloc(CC_QUAD_LIMIT, sizeof(CcQuadPiece));
+    int n = 0;
+    for (int k = 0; k + 1 < ncut; k++) {
+        double l = cuts[k], r = cuts[k + 1], e;
+        if (r - l < 1e-12) continue;
+        cc_quad_piece(c, l, r, cc_gk15(c, l, r, &e), &ps[n++]);
+    }
+    double total;
+    for (;;) {
+        double etot = 0.0;
+        int worst = 0;
+        total = 0.0;
+        for (int k = 0; k < n; k++) {
+            total += ps[k].kl + ps[k].kr;
+            etot += ps[k].err;
+            if (ps[k].err > ps[worst].err) worst = k;
+        }
+        if (!(etot > fmax(1e-14, 1e-12 * fabs(total))) || n == CC_QUAD_LIMIT) break;
+        CcQuadPiece w = ps[worst];
+        double m = 0.5 * (w.l + w.r);
+        if (!(m > w.l && m < w.r) || w.r - w.l < 1e-13) { // too small to split: accept it
+            ps[worst].err = 0.0;
+            continue;
+        }
+        cc_quad_piece(c, w.l, m, w.kl, &ps[worst]);
+        cc_quad_piece(c, m, w.r, w.kr, &ps[n++]);
+    }
+    free(ps);
+    return total;
+}
+
+static double cc_eval_gauss(const ExprArena* a, ExprIndex g, double q, const char** names,
+                            const double* bound, size_t nbound) {
+    if (!(q >= 0.0)) return NAN;
+    for (ExprIndex k = expr_start(a, g - 1); k < g; k++) {
+        if (cc_node(a, k)->type == EXPR_FUNC && cc_node(a, k)->ctx == FUNC_DELTA && !cc_free_of(a, k - 1, cc_sym(a, g))) {
+            fprintf(stderr, "Cannot integrate a delta over %s by quadrature: its argument must be linear in %s "
+                            "for the closed form.\n", cc_sym(a, g), cc_sym(a, g));
+            return NAN;
+        }
+    }
+    CcQuad c;
+    c.a = a;
+    c.body = g - 1;
+    c.start = expr_start(a, c.body);
+    c.binders = cc_binder_table(a, c.start, c.body);
+    c.n = nbound + 1;
+    c.names = (const char**)cc_alloc(c.n, sizeof(const char*));
+    c.vals = (double*)cc_alloc(c.n, sizeof(double));
+    c.names[0] = cc_sym(a, g); // shadows outer bindings of the same name
+    for (size_t k = 0; k < nbound; k++) {
+        c.names[k + 1] = names[k];
+        c.vals[k + 1] = bound[k];
+    }
+    c.sd = sqrt(q);
+    double r;
+    if (q == 0.0) {
+        c.vals[0] = 0.0;
+        r = cc_eval_numeric(a, c.body, c.names, c.vals, c.n);
+    } else {
+        r = cc_quad(&c);
+    }
+    free(c.names);
+    free(c.vals);
+    free(c.binders);
+    return r;
+}
+
+// Brent's method.
+double expr_nsolve(const ExprArena* a, ExprIndex e, const char* var, double lo, double hi,
+                   const char** symbols, const double* values, size_t n) {
+    const char** names = (const char**)cc_alloc(n + 1, sizeof(const char*));
+    double* vals = (double*)cc_alloc(n + 1, sizeof(double));
+    names[0] = var;
+    for (size_t k = 0; k < n; k++) {
+        names[k + 1] = symbols[k];
+        vals[k + 1] = values[k];
+    }
+#define CC_F(x) (vals[0] = (x), cc_eval_numeric(a, e, names, vals, n + 1))
+    double xa = lo, xb = hi, xc, d, m, fa = CC_F(xa), fb = CC_F(xb), fc;
+    double root = NAN;
+    if ((fa > 0 && fb > 0) || (fa < 0 && fb < 0) || isnan(fa) || isnan(fb)) {
+        fprintf(stderr, "expr_nsolve: no sign change of the expression in %s on [%g, %g]\n", var, lo, hi);
+        goto done;
+    }
+    xc = xb;
+    fc = fb;
+    d = m = xb - xa;
+    for (int it = 0; it < 200; it++) {
+        if ((fb > 0 && fc > 0) || (fb < 0 && fc < 0)) {
+            xc = xa;
+            fc = fa;
+            d = m = xb - xa;
+        }
+        if (fabs(fc) < fabs(fb)) {
+            xa = xb; xb = xc; xc = xa;
+            fa = fb; fb = fc; fc = fa;
+        }
+        double tol = 2.0 * DBL_EPSILON * fabs(xb) + 1e-300;
+        double xm = 0.5 * (xc - xb);
+        if (fabs(xm) <= tol || fb == 0.0) {
+            root = xb;
+            goto done;
+        }
+        if (fabs(m) >= tol && fabs(fa) > fabs(fb)) {
+            double p, q, r, t = fb / fa;
+            if (xa == xc) {
+                p = 2.0 * xm * t;
+                q = 1.0 - t;
+            } else {
+                q = fa / fc;
+                r = fb / fc;
+                p = t * (2.0 * xm * q * (q - r) - (xb - xa) * (r - 1.0));
+                q = (q - 1.0) * (r - 1.0) * (t - 1.0);
+            }
+            if (p > 0) q = -q;
+            p = fabs(p);
+            double min1 = 3.0 * xm * q - fabs(tol * q), min2 = fabs(m * q);
+            if (2.0 * p < (min1 < min2 ? min1 : min2)) {
+                m = d;
+                d = p / q;
+            } else {
+                d = xm;
+                m = d;
+            }
+        } else {
+            d = xm;
+            m = d;
+        }
+        xa = xb;
+        fa = fb;
+        xb += fabs(d) > tol ? d : (xm >= 0 ? tol : -tol);
+        fb = CC_F(xb);
+    }
+    root = xb;
+done:
+#undef CC_F
+    free(names);
+    free(vals);
+    return root;
 }
 
 //-----------------------------------------------
@@ -1327,6 +1724,54 @@ static ExprIndex cc_diff(ExprArena* a, ExprIndex i, const char* var) {
                     cc_push_num_si(a, -1, 1);
                     cc_push_node(a, EXPR_POW, 0);
                     break;
+                case FUNC_TANH: // 1 - tanh(u)^2
+                    cc_push_num_si(a, 1, 1);
+                    cc_push_num_si(a, -1, 1);
+                    expr_copy(a, u);
+                    cc_push_node(a, EXPR_FUNC, FUNC_TANH);
+                    cc_push_num_si(a, 2, 1);
+                    cc_push_node(a, EXPR_POW, 0);
+                    cc_push_node(a, EXPR_MUL, 2);
+                    cc_push_node(a, EXPR_ADD, 2);
+                    break;
+                case FUNC_ERF: // 2 pi^(-1/2) exp(-u^2)
+                    cc_push_num_si(a, 2, 1);
+                    expr_symbol(a, "pi");
+                    cc_push_num_si(a, -1, 2);
+                    cc_push_node(a, EXPR_POW, 0);
+                    cc_push_num_si(a, -1, 1);
+                    expr_copy(a, u);
+                    cc_push_num_si(a, 2, 1);
+                    cc_push_node(a, EXPR_POW, 0);
+                    cc_push_node(a, EXPR_MUL, 2);
+                    cc_push_node(a, EXPR_FUNC, FUNC_EXP);
+                    cc_push_node(a, EXPR_MUL, 3);
+                    break;
+                case FUNC_ASIN: // (1 - u^2)^(-1/2), negated for acos
+                case FUNC_ACOS:
+                    if (e.ctx == FUNC_ACOS) cc_push_num_si(a, -1, 1);
+                    cc_push_num_si(a, 1, 1);
+                    cc_push_num_si(a, -1, 1);
+                    expr_copy(a, u);
+                    cc_push_num_si(a, 2, 1);
+                    cc_push_node(a, EXPR_POW, 0);
+                    cc_push_node(a, EXPR_MUL, 2);
+                    cc_push_node(a, EXPR_ADD, 2);
+                    cc_push_num_si(a, -1, 2);
+                    cc_push_node(a, EXPR_POW, 0);
+                    if (e.ctx == FUNC_ACOS) cc_push_node(a, EXPR_MUL, 2);
+                    break;
+                case FUNC_RELU: // step(u)
+                    expr_copy(a, u);
+                    cc_push_node(a, EXPR_FUNC, FUNC_STEP);
+                    break;
+                case FUNC_STEP: // delta(u)
+                    expr_copy(a, u);
+                    cc_push_node(a, EXPR_FUNC, FUNC_DELTA);
+                    break;
+                case FUNC_DELTA: // derivatives of delta are not represented
+                    expr_reset(a, mark);
+                    return INVALID_INDEX;
                 default:
                     fprintf(stderr, "Unknown function in differentiation.\n");
                     exit(1);
@@ -1356,6 +1801,41 @@ static ExprIndex cc_diff(ExprArena* a, ExprIndex i, const char* var) {
         case EXPR_INT:
             // Nested unevaluated operators: simplify evaluates the inner one first.
             return INVALID_INDEX;
+
+        case EXPR_GAUSS: {
+            // d/dx E[z ~ N(0,q)](f) = E[df/dx] + dq/dx * E[z df/dz] / (2q).
+            // The last term is Price's theorem dE/dq = E[d2f/dz2] / 2 in its Stein
+            // form, which needs one derivative of f less and so survives kinks
+            // like relu's.
+            const char* z = cc_sym(a, i);
+            if (strcmp(z, var) == 0) return cc_push_num_si(a, 0, 1); // z is bound
+            ExprIndex f = i - 1, q = expr_start(a, f) - 1;
+            expr_copy(a, q);
+            if (cc_diff(a, f, var) == INVALID_INDEX) {
+                expr_reset(a, mark);
+                return INVALID_INDEX;
+            }
+            ExprIndex r = cc_push_node(a, EXPR_GAUSS, cc_new_sym(a, z));
+            if (cc_free_of(a, q, var)) return r;
+            if (cc_diff(a, q, var) == INVALID_INDEX) {
+                expr_reset(a, mark);
+                return INVALID_INDEX;
+            }
+            cc_push_num_si(a, 1, 2);
+            expr_copy(a, q);
+            cc_push_num_si(a, -1, 1);
+            cc_push_node(a, EXPR_POW, 0);
+            expr_copy(a, q);
+            expr_symbol(a, z);
+            if (cc_diff(a, f, z) == INVALID_INDEX) {
+                expr_reset(a, mark);
+                return INVALID_INDEX;
+            }
+            cc_push_node(a, EXPR_MUL, 2);
+            cc_push_node(a, EXPR_GAUSS, cc_new_sym(a, z));
+            cc_push_node(a, EXPR_MUL, 4);
+            return cc_push_node(a, EXPR_ADD, 2);
+        }
 
         default:
             fprintf(stderr, "Unknown expression type in differentiation.\n");
@@ -1507,9 +1987,20 @@ static ExprIndex cc_int(ExprArena* a, ExprIndex i, const char* var) {
                     expr_copy(a, u);
                     cc_push_node(a, EXPR_MUL, 2);
                     return cc_push_node(a, EXPR_ADD, 2);
+                case FUNC_RELU: // 1/2 * x * relu(x)
+                    cc_push_num_si(a, 1, 2);
+                    expr_copy(a, u);
+                    expr_copy(a, u);
+                    cc_push_node(a, EXPR_FUNC, FUNC_RELU);
+                    return cc_push_node(a, EXPR_MUL, 3);
+                case FUNC_STEP: // relu(x)
+                    expr_copy(a, u);
+                    return cc_push_node(a, EXPR_FUNC, FUNC_RELU);
+                case FUNC_DELTA: // step(x)
+                    expr_copy(a, u);
+                    return cc_push_node(a, EXPR_FUNC, FUNC_STEP);
                 default:
-                    fprintf(stderr, "Unknown function in Integration.\n");
-                    exit(1);
+                    return cc_int_fail(a, i);
             }
         }
 
@@ -1531,6 +2022,24 @@ static ExprIndex cc_int(ExprArena* a, ExprIndex i, const char* var) {
         case EXPR_INT:
             // Nested unevaluated operators: simplify evaluates the inner one first.
             return INVALID_INDEX;
+
+        case EXPR_GAUSS: {
+            const char* z = cc_sym(a, i);
+            ExprIndex f = i - 1, q = expr_start(a, f) - 1;
+            if (cc_free_of(a, i, var)) { // a constant: c * x
+                expr_copy(a, i);
+                expr_symbol(a, var);
+                return cc_push_node(a, EXPR_MUL, 2);
+            }
+            if (!cc_free_of(a, q, var)) return cc_int_fail(a, i);
+            // ∫ E[f] dx = E[∫ f dx] when the variance does not depend on x
+            expr_copy(a, q);
+            if (cc_int(a, f, var) == INVALID_INDEX) {
+                expr_reset(a, mark);
+                return INVALID_INDEX;
+            }
+            return cc_push_node(a, EXPR_GAUSS, cc_new_sym(a, z));
+        }
 
         default:
             fprintf(stderr, "Unknown expression type in Integration.\n");
@@ -1597,8 +2106,9 @@ static int cc_kind_rank(ExprType t) {
         case EXPR_FUNC:   return 1;
         case EXPR_DIFF:   return 2;
         case EXPR_INT:    return 3;
-        case EXPR_BLADE:  return 5;
-        default:          return 4;
+        case EXPR_GAUSS:  return 4;
+        case EXPR_BLADE:  return 6;
+        default:          return 5;
     }
 }
 
@@ -1638,6 +2148,11 @@ int expr_compare(const ExprArena* a, ExprIndex u, ExprIndex v) {
             case EXPR_INT: {
                 int c = strcmp(cc_sym(a, u), cc_sym(a, v));
                 return c ? cc_sign(c) : expr_compare(a, u - 1, v - 1);
+            }
+            case EXPR_GAUSS: { // variable, then body, then variance
+                int c = strcmp(cc_sym(a, u), cc_sym(a, v));
+                if (!c) c = expr_compare(a, u - 1, v - 1);
+                return c ? cc_sign(c) : expr_compare(a, expr_child(a, u, 0), expr_child(a, v, 0));
             }
             case EXPR_BLADE:
                 return cc_blade_cmp(cc_node(a, u)->ctx, cc_node(a, v)->ctx);
@@ -1760,6 +2275,7 @@ static ExprIndex cc_mv_calculus(ExprArena* a, ExprIndex A, const char* var, bool
 static ExprIndex cc_canon_add(ExprArena* a, const ExprIndex* ops, size_t n_ops);
 static ExprIndex cc_canon_mul(ExprArena* a, const ExprIndex* ops, size_t n_ops);
 static ExprIndex cc_simplify_pow(ExprArena* a, ExprIndex B, ExprIndex X);
+static ExprIndex cc_gauss(ExprArena* a, ExprIndex Q, ExprIndex F, const char* var, int depth, bool strict);
 
 // Push c * r for a canonical non-numeric term r.
 static ExprIndex cc_push_term(ExprArena* a, const mpq_t c, ExprIndex r) {
@@ -2239,14 +2755,15 @@ static ExprIndex cc_simplify(ExprArena* a, ExprIndex i) {
                 }
                 return expr_keep(a, mark, cc_mv_exp(a, A));
             }
-            if ((f == FUNC_SIN || f == FUNC_COS) && cc_is_negative(a, A)) {
-                // cos(-u) = cos(u), sin(-u) = -sin(u)
+            bool odd = f == FUNC_SIN || f == FUNC_TANH || f == FUNC_ERF || f == FUNC_ASIN;
+            if ((odd || f == FUNC_COS || f == FUNC_DELTA) && cc_is_negative(a, A)) {
+                // cos and delta are even; sin, tanh, erf, asin are odd
                 ExprIndex pair[2];
                 pair[0] = cc_push_num_si(a, -1, 1);
                 pair[1] = A;
                 cc_canon_mul(a, pair, 2); // u is on top
                 ExprIndex fu = cc_simplify(a, cc_push_node(a, EXPR_FUNC, e.ctx));
-                if (f == FUNC_SIN) {
+                if (odd) {
                     pair[0] = cc_push_num_si(a, -1, 1);
                     pair[1] = fu;
                     fu = cc_canon_mul(a, pair, 2);
@@ -2256,7 +2773,16 @@ static ExprIndex cc_simplify(ExprArena* a, ExprIndex i) {
             bool inner_log = cc_is(a, A, EXPR_FUNC) && cc_node(a, A)->ctx == FUNC_LOG;
             bool inner_exp = cc_is(a, A, EXPR_FUNC) && cc_node(a, A)->ctx == FUNC_EXP;
             ExprIndex r;
-            if (f == FUNC_SIN && cc_is_num_si(a, A, 0)) r = cc_push_num_si(a, 0, 1);
+            bool zero_at_0 = f == FUNC_SIN || f == FUNC_TANH || f == FUNC_ERF || f == FUNC_ASIN || f == FUNC_RELU;
+            if (zero_at_0 && cc_is_num_si(a, A, 0)) r = cc_push_num_si(a, 0, 1);
+            else if (f == FUNC_ACOS && cc_is_num_si(a, A, 1)) r = cc_push_num_si(a, 0, 1);
+            else if (f == FUNC_RELU && cc_is(a, A, EXPR_NUMBER)) r = mpq_sgn(*cc_num(a, A)) > 0 ? A : cc_push_num_si(a, 0, 1);
+            else if (f == FUNC_DELTA && cc_is(a, A, EXPR_NUMBER) && mpq_sgn(*cc_num(a, A)) != 0)
+                r = cc_push_num_si(a, 0, 1);
+            else if (f == FUNC_STEP && cc_is(a, A, EXPR_NUMBER)) {
+                int sg = mpq_sgn(*cc_num(a, A));
+                r = sg > 0 ? cc_push_num_si(a, 1, 1) : sg < 0 ? cc_push_num_si(a, 0, 1) : cc_push_num_si(a, 1, 2);
+            }
             else if ((f == FUNC_COS || f == FUNC_EXP) && cc_is_num_si(a, A, 0)) r = cc_push_num_si(a, 1, 1);
             else if (f == FUNC_LOG && cc_is_num_si(a, A, 1)) r = cc_push_num_si(a, 0, 1);
             else if ((f == FUNC_EXP && inner_log) || (f == FUNC_LOG && inner_exp)) r = A - 1;
@@ -2288,6 +2814,20 @@ static ExprIndex cc_simplify(ExprArena* a, ExprIndex i) {
             }
             free(ent);
             return cc_push_node(a, EXPR_MATRIX, e.ctx); // entries sit right below
+        }
+
+        case EXPR_GAUSS: {
+            const char* z = cc_sym(a, i);
+            ExprIndex Q = cc_simplify(a, expr_child(a, i, 0));
+            ExprIndex F = cc_simplify(a, i - 1);
+            if (cc_is(a, Q, EXPR_MATRIX) || cc_is_mv(a, Q) || cc_is_mv(a, F))
+                cc_die("expectations need a scalar variance and a scalar or matrix body");
+            if (!cc_is(a, F, EXPR_MATRIX)) return expr_keep(a, mark, cc_gauss(a, Q, F, z, 0, false));
+            ExprIndex* ent = cc_entries(a, F); // entry by entry
+            uint32_t n = expr_arity(a, F);
+            for (uint32_t k = 0; k < n; k++) cc_gauss(a, Q, ent[k], z, 0, false);
+            free(ent);
+            return expr_keep(a, mark, cc_push_node(a, EXPR_MATRIX, cc_node(a, F)->ctx));
         }
 
         default:
@@ -2422,6 +2962,11 @@ static ExprIndex cc_expand(ExprArena* a, ExprIndex i) {
             cc_expand(a, i - 1);
             r = cc_push_node(a, e.type, cc_new_sym(a, cc_sym(a, i)));
             break;
+        case EXPR_GAUSS: // linearity splits the expanded body
+            cc_expand(a, expr_child(a, i, 0));
+            cc_expand(a, i - 1);
+            r = cc_simplify(a, cc_push_node(a, EXPR_GAUSS, cc_new_sym(a, cc_sym(a, i))));
+            break;
         case EXPR_MATRIX: {
             ExprIndex* ent = cc_entries(a, i);
             uint32_t n = expr_arity(a, i);
@@ -2477,6 +3022,512 @@ ExprIndex expr_expand(ExprArena* a, ExprIndex e) {
     for (ExprIndex i = expr_start(a, x); i <= x && !denoms; i++) denoms = cc_is_big_denom(a, i);
     if (denoms) x = cc_simplify(a, cc_expand_denoms(a, x)); // re-sort the rewritten factors
     return cc_finish(a, mark, x);
+}
+
+//-----------------------------------------------
+// Gaussian expectations
+//-----------------------------------------------
+// E[z ~ N(0, q)](f) replaces the trace over a spin by an integral over a
+// continuous variable against its Gaussian density. expr_simplify evaluates
+// it with the rules below and keeps an expectation node where none applies;
+// expr_eval_numeric integrates such nodes by quadrature.
+//   - linearity: sums split and factors free of z come out
+//   - Wick moments:   E[z^n] = (n-1)!! q^(n/2), 0 for odd n
+//   - reweighting:    E[exp(c0 + c1 z + c2 z^2) g(z)]
+//                       = (1 - 2 c2 q)^(-1/2) exp(c0 + c1^2 q'/2) E[z ~ N(0, q')](g(z + c1 q')),
+//                     q' = q / (1 - 2 c2 q)
+//   - erf:            E[erf(a + b z)] = erf(a / sqrt(1 + 2 b^2 q))
+//                     E[erf(b1 z) erf(b2 z)] = (2/pi) asin(2 b1 b2 q / sqrt((1 + 2 b1^2 q)(1 + 2 b2^2 q)))
+//   - half line:      relu(c z) and step(c z), c a number, restrict z to one
+//                     side, and E[step(z) z^m] = E[|z|^m] / 2
+//                     and E[step(c0 + c1 z)], E[relu(c0 + c1 z)] by the normal CDF
+//   - delta:          E[g(z) delta(c0 + c1 z)] = g(z0) p(z0) / |c1|, z0 = -c0/c1
+//   - odd integrands: E[f] = 0 when f(-z) = -f(z)
+//   - Stein's lemma:  E[z g(z)] = q E[g'(z)], used when the right side closes
+// Variances are assumed to keep the expectations finite (1 - 2 c2 q > 0).
+
+#define CC_GAUSS_DEPTH 8
+#define CC_GAUSS_SIZE 300 // bodies larger than this are not expanded or differentiated
+
+// Does f hold an expectation that depends on var? No rule sees inside one.
+static bool cc_has_open_gauss(const ExprArena* a, ExprIndex f, const char* var) {
+    for (ExprIndex k = expr_start(a, f); k <= f; k++)
+        if (cc_is(a, k, EXPR_GAUSS) && !cc_free_of(a, k, var)) return true;
+    return false;
+}
+
+static ExprIndex cc_mul2(ExprArena* a, ExprIndex x, ExprIndex y) {
+    ExprIndex p[2];
+    p[0] = x;
+    p[1] = y;
+    return cc_canon_mul(a, p, 2);
+}
+
+static ExprIndex cc_mul3(ExprArena* a, ExprIndex x, ExprIndex y, ExprIndex z) {
+    ExprIndex p[3];
+    p[0] = x;
+    p[1] = y;
+    p[2] = z;
+    return cc_canon_mul(a, p, 3);
+}
+
+static ExprIndex cc_add2(ExprArena* a, ExprIndex x, ExprIndex y) {
+    ExprIndex p[2];
+    p[0] = x;
+    p[1] = y;
+    return cc_canon_add(a, p, 2);
+}
+
+// x^(n/d) for simplified x
+static ExprIndex cc_powq(ExprArena* a, ExprIndex x, long n, unsigned long d) {
+    size_t mark = expr_mark(a);
+    ExprIndex e = cc_push_num_si(a, n, d);
+    return expr_keep(a, mark, cc_simplify_pow(a, x, e));
+}
+
+// f(x), simplified, for simplified x
+static ExprIndex cc_apply(ExprArena* a, FuncType f, ExprIndex x) {
+    size_t mark = expr_mark(a);
+    expr_copy(a, x);
+    return expr_keep(a, mark, cc_simplify(a, cc_push_node(a, EXPR_FUNC, f)));
+}
+
+// Power of var in the factor f: n for var^n (n >= 1), 0 when f is free of var,
+// -1 otherwise.
+static long cc_var_power(const ExprArena* a, ExprIndex f, const char* var) {
+    long n;
+    if (cc_is_var(a, f, var)) return 1;
+    if (cc_is(a, f, EXPR_POW) && cc_is_var(a, expr_child(a, f, 0), var) && cc_small_int(a, f - 1, &n) && n >= 1)
+        return n;
+    return cc_free_of(a, f, var) ? 0 : -1;
+}
+
+// Coefficients c[0..deg] of u as a polynomial in var of degree at most deg
+// (deg <= 2), pushed on the stack. False, with the stack unchanged, if u is not
+// such a polynomial.
+static bool cc_poly_coeffs(ExprArena* a, ExprIndex u, const char* var, int deg, ExprIndex* c) {
+    size_t mark = expr_mark(a);
+    ExprIndex X = expr_expand(a, u);
+    ExprIndex tbuf[CC_KIDS_INLINE];
+    uint32_t nt = 1;
+    ExprIndex* terms = tbuf;
+    if (cc_is(a, X, EXPR_ADD)) terms = cc_kids(a, X, &nt, tbuf);
+    else tbuf[0] = X;
+    ExprIndex* by[3] = {NULL, NULL, NULL};
+    uint32_t cnt[3] = {0, 0, 0};
+    for (int d = 0; d <= deg; d++) by[d] = (ExprIndex*)cc_alloc(nt, sizeof(ExprIndex));
+    bool ok = true;
+    for (uint32_t k = 0; k < nt && ok; k++) {
+        ExprIndex fbuf[CC_KIDS_INLINE];
+        uint32_t nf = 1;
+        ExprIndex* fs = fbuf;
+        if (cc_is(a, terms[k], EXPR_MUL)) fs = cc_kids(a, terms[k], &nf, fbuf);
+        else fbuf[0] = terms[k];
+        ExprIndex* coef = (ExprIndex*)cc_alloc(nf, sizeof(ExprIndex));
+        uint32_t nc = 0;
+        long d = 0;
+        for (uint32_t j = 0; j < nf && ok; j++) {
+            long p = cc_var_power(a, fs[j], var);
+            if (p < 0) ok = false;
+            else if (p == 0) coef[nc++] = fs[j];
+            else d += p;
+        }
+        if (ok && d > deg) ok = false;
+        if (ok) by[d][cnt[d]++] = nc == 0 ? cc_push_num_si(a, 1, 1) : nc == 1 ? coef[0] : cc_canon_mul(a, coef, nc);
+        free(coef);
+        cc_kids_free(fs, fbuf);
+    }
+    cc_kids_free(terms, tbuf);
+    for (int d = 0; d <= deg; d++) {
+        if (ok) c[d] = cnt[d] == 0 ? cc_push_num_si(a, 0, 1) : cnt[d] == 1 ? by[d][0] : cc_canon_add(a, by[d], cnt[d]);
+        free(by[d]);
+    }
+    if (!ok) expr_reset(a, mark);
+    return ok;
+}
+
+// Is f odd in var, f(-var) = -f(var)?
+static bool cc_is_odd(ExprArena* a, ExprIndex f, const char* var) {
+    size_t mark = expr_mark(a);
+    ExprIndex neg = cc_mul2(a, cc_push_num_si(a, -1, 1), expr_symbol(a, var));
+    ExprIndex r = cc_replace(a, f, &var, &neg, 1);
+    bool odd = r != INVALID_INDEX && cc_is_num_si(a, cc_add2(a, f, cc_simplify(a, r)), 0);
+    expr_reset(a, mark);
+    return odd;
+}
+
+// E[z^n] = (n-1)!! Q^(n/2), 0 for odd n
+static ExprIndex cc_moment(ExprArena* a, long n, ExprIndex Q) {
+    if (n % 2) return cc_push_num_si(a, 0, 1);
+    size_t mark = expr_mark(a);
+    mpq_t c;
+    mpq_init(c);
+    mpq_set_ui(c, 1, 1);
+    for (long k = n - 1; k > 1; k -= 2) mpz_mul_ui(mpq_numref(c), mpq_numref(c), (unsigned long)k);
+    ExprIndex cn = expr_number_mpq(a, c);
+    mpq_clear(c);
+    return expr_keep(a, mark, cc_mul2(a, cn, cc_powq(a, Q, n, 2)));
+}
+
+// E[|z|^m]: the even moments, and 2^j j! sqrt(2/pi) Q^(m/2) for m = 2j + 1
+static ExprIndex cc_abs_moment(ExprArena* a, long m, ExprIndex Q) {
+    if (m % 2 == 0) return cc_moment(a, m, Q);
+    size_t mark = expr_mark(a);
+    mpq_t c;
+    mpq_init(c);
+    mpq_set_ui(c, 1, 1);
+    for (long k = 1; 2 * k < m; k++) mpz_mul_ui(mpq_numref(c), mpq_numref(c), (unsigned long)(2 * k));
+    ExprIndex ops[4];
+    ops[0] = expr_number_mpq(a, c);
+    mpq_clear(c);
+    ops[1] = cc_powq(a, cc_push_num_si(a, 2, 1), 1, 2);
+    ops[2] = cc_powq(a, expr_pi(a), -1, 2);
+    ops[3] = cc_powq(a, Q, m, 2);
+    return expr_keep(a, mark, cc_canon_mul(a, ops, 4));
+}
+
+typedef struct {
+    ExprIndex arg; // argument of the function
+    long k;        // power of the factor
+    FuncType f;
+    uint32_t at;   // position among the factors
+} CcGaussFactor;
+
+// Reweighting by the factor exp(u), u quadratic in var; rest = the other factors.
+static ExprIndex cc_gauss_reweight(ExprArena* a, ExprIndex Q, ExprIndex u, const ExprIndex* rest, uint32_t nrest,
+                                   const char* var, int depth) {
+    ExprIndex c[3];
+    if (!cc_poly_coeffs(a, u, var, 2, c)) return INVALID_INDEX;
+    ExprIndex sc = cc_add2(a, cc_push_num_si(a, 1, 1), cc_mul3(a, cc_push_num_si(a, -2, 1), c[2], Q));
+    ExprIndex q2 = cc_mul2(a, Q, cc_powq(a, sc, -1, 1));
+    ExprIndex expo = cc_add2(a, c[0], cc_mul3(a, cc_push_num_si(a, 1, 2), cc_powq(a, c[1], 2, 1), q2));
+    ExprIndex pre = cc_mul2(a, cc_powq(a, sc, -1, 2), cc_apply(a, FUNC_EXP, expo));
+    if (nrest == 0) return pre;
+    ExprIndex R = nrest == 1 ? rest[0] : cc_canon_mul(a, rest, nrest);
+    ExprIndex shift = cc_add2(a, expr_symbol(a, var), cc_mul2(a, c[1], q2));
+    ExprIndex Rs = cc_replace(a, R, &var, &shift, 1);
+    if (Rs == INVALID_INDEX) return INVALID_INDEX;
+    ExprIndex e = cc_gauss(a, q2, cc_simplify(a, Rs), var, depth + 1, true);
+    return e == INVALID_INDEX ? INVALID_INDEX : cc_mul2(a, pre, e);
+}
+
+// var^n times relu and step factors of c var, c a number
+static ExprIndex cc_gauss_half(ExprArena* a, ExprIndex Q, long n, const CcGaussFactor* h, uint32_t nh, const char* var) {
+    int side = 0;
+    bool mixed = false;
+    long m = n;
+    mpq_t scale;
+    mpq_init(scale);
+    mpq_set_ui(scale, 1, 1);
+    ExprIndex r = INVALID_INDEX;
+    uint32_t k;
+    for (k = 0; k < nh; k++) {
+        ExprIndex c[2];
+        if (!cc_poly_coeffs(a, h[k].arg, var, 1, c) || !cc_is_num_si(a, c[0], 0) || !cc_is(a, c[1], EXPR_NUMBER))
+            break;
+        int sg = mpq_sgn(*cc_num(a, c[1]));
+        if (side && sg != side) mixed = true;
+        side = sg;
+        if (h[k].f == FUNC_RELU) { // relu(c z)^p = |c|^p |z|^p on its side
+            mpq_t p;
+            mpq_init(p);
+            mpq_abs(p, *cc_num(a, c[1]));
+            for (long j = 0; j < h[k].k; j++) mpq_mul(scale, scale, p);
+            mpq_clear(p);
+            m += h[k].k;
+        }
+    }
+    if (k < nh && nh == 1 && n == 0 && (h[0].f == FUNC_STEP || h[0].k == 1)) {
+        // one step or relu of c0 + c1 z, which is N(c0, s^2) with s^2 = c1^2 Q:
+        // E[step] = (1 + erf(c0 / sqrt(2 s^2))) / 2, E[relu] = c0 E[step] + sqrt(s^2 / (2 pi)) exp(-c0^2 / (2 s^2))
+        // Square roots are taken factor by factor, |c1| = (c1^2)^(1/2), so that
+        // terms from different rules combine.
+        ExprIndex c[2];
+        if (cc_poly_coeffs(a, h[0].arg, var, 1, c) && !cc_is_num_si(a, c[1], 0)) {
+            ExprIndex c1sq = cc_powq(a, c[1], 2, 1);
+            ExprIndex ops[4];
+            ops[0] = c[0];
+            ops[1] = cc_powq(a, c1sq, -1, 2);
+            ops[2] = cc_powq(a, cc_push_num_si(a, 2, 1), -1, 2);
+            ops[3] = cc_powq(a, Q, -1, 2);
+            ExprIndex x = cc_canon_mul(a, ops, 4);
+            r = cc_mul2(a, cc_push_num_si(a, 1, 2), cc_add2(a, cc_push_num_si(a, 1, 1), cc_apply(a, FUNC_ERF, x)));
+            if (h[0].f == FUNC_RELU) {
+                ExprIndex e = cc_mul3(a, cc_push_num_si(a, -1, 2), cc_powq(a, c[0], 2, 1),
+                                      cc_mul2(a, cc_powq(a, c1sq, -1, 1), cc_powq(a, Q, -1, 1)));
+                ExprIndex g[5];
+                g[0] = cc_powq(a, c1sq, 1, 2);
+                g[1] = cc_powq(a, cc_push_num_si(a, 2, 1), -1, 2);
+                g[2] = cc_powq(a, expr_pi(a), -1, 2);
+                g[3] = cc_powq(a, Q, 1, 2);
+                g[4] = cc_apply(a, FUNC_EXP, e);
+                r = cc_add2(a, cc_mul2(a, c[0], r), cc_canon_mul(a, g, 5));
+            }
+        }
+    }
+    if (k == nh) {
+        if (mixed) { // the two half lines only meet at 0
+            r = cc_push_num_si(a, 0, 1);
+        } else { // left side: substitute z -> -z, which flips z^n
+            mpq_t half;
+            mpq_init(half);
+            mpq_set_si(half, side < 0 && n % 2 ? -1 : 1, 2);
+            mpq_mul(scale, scale, half);
+            mpq_clear(half);
+            r = cc_mul2(a, expr_number_mpq(a, scale), cc_abs_moment(a, m, Q));
+        }
+    }
+    mpq_clear(scale);
+    return r;
+}
+
+// The factors fs with fs[at] = delta(c0 + c1 var), c1 != 0: the other factors at
+// z0 = -c0/c1, times the density there over |c1|.
+static ExprIndex cc_gauss_delta(ExprArena* a, ExprIndex Q, const ExprIndex* fs, uint32_t nf, uint32_t at,
+                                const char* var) {
+    ExprIndex c[2];
+    if (!cc_poly_coeffs(a, fs[at] - 1, var, 1, c) || cc_is_num_si(a, c[1], 0)) return INVALID_INDEX;
+    ExprIndex z0 = cc_mul3(a, cc_push_num_si(a, -1, 1), c[0], cc_powq(a, c[1], -1, 1));
+    ExprIndex ops[6];
+    ops[0] = cc_powq(a, cc_powq(a, c[1], 2, 1), -1, 2); // 1/|c1|
+    ops[1] = cc_powq(a, cc_push_num_si(a, 2, 1), -1, 2);
+    ops[2] = cc_powq(a, expr_pi(a), -1, 2);
+    ops[3] = cc_powq(a, Q, -1, 2);
+    ops[4] = cc_apply(a, FUNC_EXP, cc_mul3(a, cc_push_num_si(a, -1, 2), cc_powq(a, z0, 2, 1), cc_powq(a, Q, -1, 1)));
+    ops[5] = cc_push_num_si(a, 1, 1);
+    if (nf > 1) {
+        ExprIndex* rest = (ExprIndex*)cc_alloc(nf, sizeof(ExprIndex));
+        uint32_t nr = 0;
+        for (uint32_t k = 0; k < nf; k++)
+            if (k != at) rest[nr++] = fs[k];
+        ExprIndex R = nr == 1 ? rest[0] : cc_canon_mul(a, rest, nr);
+        free(rest);
+        ExprIndex Rz = cc_replace(a, R, &var, &z0, 1);
+        if (Rz == INVALID_INDEX) return INVALID_INDEX;
+        ops[5] = cc_simplify(a, Rz);
+    }
+    return cc_canon_mul(a, ops, 6);
+}
+
+// Products of erf factors with arguments linear in var
+static ExprIndex cc_gauss_erf(ExprArena* a, ExprIndex Q, const CcGaussFactor* e, uint32_t ne, const char* var) {
+    ExprIndex c[2], d[2];
+    if (ne == 1 && e[0].k == 1) { // erf(c0 / sqrt(1 + 2 c1^2 Q))
+        if (!cc_poly_coeffs(a, e[0].arg, var, 1, c)) return INVALID_INDEX;
+        ExprIndex s = cc_add2(a, cc_push_num_si(a, 1, 1), cc_mul3(a, cc_push_num_si(a, 2, 1), cc_powq(a, c[1], 2, 1), Q));
+        return cc_apply(a, FUNC_ERF, cc_mul2(a, c[0], cc_powq(a, s, -1, 2)));
+    }
+    bool square = ne == 1 && e[0].k == 2, pair = ne == 2 && e[0].k == 1 && e[1].k == 1;
+    if (!square && !pair) return INVALID_INDEX;
+    if (!cc_poly_coeffs(a, e[0].arg, var, 1, c) || !cc_is_num_si(a, c[0], 0)) return INVALID_INDEX;
+    if (pair) {
+        if (!cc_poly_coeffs(a, e[1].arg, var, 1, d) || !cc_is_num_si(a, d[0], 0)) return INVALID_INDEX;
+    } else {
+        d[1] = c[1];
+    }
+    ExprIndex ops[5];
+    ops[0] = cc_push_num_si(a, 2, 1);
+    ops[1] = c[1];
+    ops[2] = d[1];
+    ops[3] = Q;
+    ops[4] = cc_powq(a, cc_add2(a, cc_push_num_si(a, 1, 1),
+                                cc_mul3(a, cc_push_num_si(a, 2, 1), cc_powq(a, c[1], 2, 1), Q)), -1, 2);
+    ExprIndex x = cc_canon_mul(a, ops, 5);
+    x = cc_mul2(a, x, cc_powq(a, cc_add2(a, cc_push_num_si(a, 1, 1),
+                                         cc_mul3(a, cc_push_num_si(a, 2, 1), cc_powq(a, d[1], 2, 1), Q)), -1, 2));
+    return cc_mul3(a, cc_push_num_si(a, 2, 1), cc_powq(a, expr_pi(a), -1, 1), cc_apply(a, FUNC_ASIN, x));
+}
+
+// Closed form of E[D] for D a product of factors that all depend on var, or
+// INVALID_INDEX (stack unchanged).
+static ExprIndex cc_gauss_closed(ExprArena* a, ExprIndex Q, ExprIndex D, const char* var, int depth) {
+    if (depth > CC_GAUSS_DEPTH) return INVALID_INDEX;
+    size_t mark = expr_mark(a);
+    ExprIndex fbuf[CC_KIDS_INLINE];
+    uint32_t nf = 1;
+    ExprIndex* fs = fbuf;
+    if (cc_is(a, D, EXPR_MUL)) fs = cc_kids(a, D, &nf, fbuf);
+    else fbuf[0] = D;
+
+    long n = 0;            // power of var
+    long iexp = -1;        // position of the exp factor
+    uint32_t nother = 0;   // factors no rule knows
+    CcGaussFactor* erfs = (CcGaussFactor*)cc_alloc(nf, sizeof(CcGaussFactor));
+    CcGaussFactor* halves = (CcGaussFactor*)cc_alloc(nf, sizeof(CcGaussFactor));
+    uint32_t nerf = 0, nhalf = 0;
+    long idelta = -1, ndelta = 0;
+    for (uint32_t k = 0; k < nf; k++) {
+        ExprIndex base = fs[k];
+        long p = 1;
+        if (cc_is(a, base, EXPR_POW) && cc_small_int(a, base - 1, &p) && p >= 1) base = expr_child(a, base, 0);
+        else p = 1;
+        FuncType f = cc_is(a, base, EXPR_FUNC) ? (FuncType)cc_node(a, base)->ctx : FUNC_SIN;
+        CcGaussFactor g;
+        g.arg = base - 1;
+        g.k = p;
+        g.f = f;
+        g.at = k;
+        if (cc_is_var(a, base, var)) n += p;
+        else if (!cc_is(a, base, EXPR_FUNC)) nother++;
+        else if (f == FUNC_EXP && p == 1 && iexp < 0) iexp = k;
+        else if (f == FUNC_ERF) erfs[nerf++] = g;
+        else if (f == FUNC_RELU || f == FUNC_STEP) halves[nhalf++] = g;
+        else if (f == FUNC_DELTA) {
+            ndelta++;
+            if (p == 1) idelta = k;
+        } else nother++;
+    }
+
+    ExprIndex r = INVALID_INDEX;
+    bool small = expr_size(a, D) <= CC_GAUSS_SIZE;
+    if (cc_has_open_gauss(a, D, var)) {
+        if (cc_is_odd(a, D, var)) r = cc_push_num_si(a, 0, 1);
+    } else if (ndelta) {
+        if (ndelta == 1 && idelta >= 0) r = cc_gauss_delta(a, Q, fs, nf, (uint32_t)idelta, var);
+    } else if (iexp >= 0) {
+        ExprIndex* rest = (ExprIndex*)cc_alloc(nf, sizeof(ExprIndex));
+        uint32_t nrest = 0;
+        for (uint32_t k = 0; k < nf; k++)
+            if ((long)k != iexp) rest[nrest++] = fs[k];
+        if (small || nrest == 0) r = cc_gauss_reweight(a, Q, fs[iexp] - 1, rest, nrest, var, depth);
+        free(rest);
+    } else if (nerf == 0 && nhalf == 0 && nother == 0) {
+        r = cc_moment(a, n, Q);
+    } else {
+        if (nhalf && !nerf && !nother) r = cc_gauss_half(a, Q, n, halves, nhalf, var);
+        if (r == INVALID_INDEX && nerf && !nhalf && !nother && n == 0) r = cc_gauss_erf(a, Q, erfs, nerf, var);
+        if (r == INVALID_INDEX && cc_is_odd(a, D, var)) r = cc_push_num_si(a, 0, 1);
+        if (r == INVALID_INDEX && n >= 1 && small) { // Stein: E[z g] = Q E[g']
+            ExprIndex g = cc_mul2(a, D, cc_powq(a, expr_symbol(a, var), -1, 1));
+            ExprIndex dg = cc_diff(a, g, var);
+            ExprIndex e = dg == INVALID_INDEX ? INVALID_INDEX
+                                              : cc_gauss(a, Q, cc_simplify(a, dg), var, depth + 1, true);
+            if (e != INVALID_INDEX) r = cc_mul2(a, Q, e);
+        }
+    }
+    free(erfs);
+    free(halves);
+    cc_kids_free(fs, fbuf);
+    if (r == INVALID_INDEX) {
+        expr_reset(a, mark);
+        return INVALID_INDEX;
+    }
+    return expr_keep(a, mark, r);
+}
+
+// E[var ~ N(0, Q)](F) for simplified Q and F, simplified. Parts without a
+// closed form stay expectation nodes, or make the result INVALID_INDEX (stack
+// unchanged) when strict.
+static ExprIndex cc_gauss(ExprArena* a, ExprIndex Q, ExprIndex F, const char* var, int depth, bool strict) {
+    size_t mark = expr_mark(a);
+    if (cc_free_of(a, F, var)) return expr_copy(a, F);
+    if (cc_is_num_si(a, Q, 0)) { // a point mass at 0
+        ExprIndex zero = cc_push_num_si(a, 0, 1);
+        ExprIndex r = cc_replace(a, F, &var, &zero, 1);
+        if (r != INVALID_INDEX) return expr_keep(a, mark, cc_simplify(a, r));
+        expr_reset(a, mark);
+    }
+    ExprIndex buf[CC_KIDS_INLINE];
+    uint32_t n;
+    if (cc_is(a, F, EXPR_ADD)) {
+        ExprIndex* ts = cc_kids(a, F, &n, buf);
+        ExprIndex* rs = (ExprIndex*)cc_alloc(n, sizeof(ExprIndex));
+        bool ok = true;
+        for (uint32_t k = 0; k < n && ok; k++) {
+            rs[k] = cc_gauss(a, Q, ts[k], var, depth, strict);
+            ok = rs[k] != INVALID_INDEX;
+        }
+        ExprIndex r = ok ? cc_canon_add(a, rs, n) : INVALID_INDEX;
+        free(rs);
+        cc_kids_free(ts, buf);
+        if (!ok) {
+            expr_reset(a, mark);
+            return INVALID_INDEX;
+        }
+        return expr_keep(a, mark, r);
+    }
+    if (cc_is(a, F, EXPR_MUL)) { // factors free of var come out
+        ExprIndex* fs = cc_kids(a, F, &n, buf);
+        ExprIndex* out = (ExprIndex*)cc_alloc(n + 1, sizeof(ExprIndex));
+        ExprIndex* dep = (ExprIndex*)cc_alloc(n, sizeof(ExprIndex));
+        uint32_t nfree = 0, ndep = 0;
+        for (uint32_t k = 0; k < n; k++) {
+            if (cc_free_of(a, fs[k], var)) out[nfree++] = fs[k];
+            else dep[ndep++] = fs[k];
+        }
+        ExprIndex r = INVALID_INDEX;
+        if (nfree) {
+            ExprIndex D = ndep == 1 ? dep[0] : cc_canon_mul(a, dep, ndep);
+            out[nfree] = cc_gauss(a, Q, D, var, depth, strict);
+            if (out[nfree] != INVALID_INDEX) r = cc_canon_mul(a, out, nfree + 1);
+        }
+        free(out);
+        free(dep);
+        cc_kids_free(fs, buf);
+        if (nfree) {
+            if (r == INVALID_INDEX) expr_reset(a, mark);
+            return r == INVALID_INDEX ? INVALID_INDEX : expr_keep(a, mark, r);
+        }
+    }
+    ExprIndex r = cc_gauss_closed(a, Q, F, var, depth);
+    if (r != INVALID_INDEX) return expr_keep(a, mark, r);
+    if (depth < CC_GAUSS_DEPTH && expr_size(a, F) <= CC_GAUSS_SIZE && !cc_has_open_gauss(a, F, var)) {
+        // a polynomial hidden in powers of sums
+        ExprIndex X = expr_expand(a, F);
+        if (expr_compare(a, X, F) != 0) {
+            r = cc_gauss(a, Q, X, var, depth + 1, strict);
+            if (r != INVALID_INDEX) return expr_keep(a, mark, r);
+        }
+    }
+    expr_reset(a, mark);
+    if (strict) return INVALID_INDEX;
+    expr_copy(a, Q);
+    expr_copy(a, F);
+    return cc_push_node(a, EXPR_GAUSS, cc_new_sym(a, var));
+}
+
+ExprIndex expr_expectation(ExprArena* a, ExprIndex f, const char* var, ExprIndex q) {
+    if (f == INVALID_INDEX || q == INVALID_INDEX) return INVALID_INDEX;
+    size_t mark = expr_mark(a);
+    expr_copy(a, q);
+    expr_copy(a, f);
+    ExprIndex g = cc_push_node(a, EXPR_GAUSS, cc_new_sym(a, var));
+    return cc_finish(a, mark, cc_simplify(a, g));
+}
+
+ExprIndex expr_expectation2(ExprArena* a, ExprIndex f, const char* z1, const char* z2,
+                            ExprIndex q11, ExprIndex q12, ExprIndex q22) {
+    if (f == INVALID_INDEX || q11 == INVALID_INDEX || q12 == INVALID_INDEX || q22 == INVALID_INDEX)
+        return INVALID_INDEX;
+    size_t mark = expr_mark(a);
+    // z2 = (q12/q11) z1 + w with w ~ N(0, q22 - q12^2/q11) independent of z1;
+    // w reuses the name z2.
+    expr_copy(a, q12);
+    expr_copy(a, q11);
+    cc_push_num_si(a, -1, 1);
+    cc_push_node(a, EXPR_POW, 0);
+    expr_symbol(a, z1);
+    cc_push_node(a, EXPR_MUL, 3);
+    expr_symbol(a, z2);
+    ExprIndex shift = cc_push_node(a, EXPR_ADD, 2);
+    ExprIndex root = expr_copy(a, q11);
+    expr_copy(a, q22);
+    cc_push_num_si(a, -1, 1);
+    expr_copy(a, q12);
+    cc_push_num_si(a, 2, 1);
+    cc_push_node(a, EXPR_POW, 0);
+    expr_copy(a, q11);
+    cc_push_num_si(a, -1, 1);
+    cc_push_node(a, EXPR_POW, 0);
+    cc_push_node(a, EXPR_MUL, 3);
+    cc_push_node(a, EXPR_ADD, 2);
+    if (cc_replace(a, f, &z2, &shift, 1) == INVALID_INDEX) {
+        expr_reset(a, mark);
+        return INVALID_INDEX;
+    }
+    cc_push_node(a, EXPR_GAUSS, cc_new_sym(a, z2));
+    root = cc_push_node(a, EXPR_GAUSS, cc_new_sym(a, z1));
+    return cc_finish(a, mark, cc_simplify(a, root));
 }
 
 //-----------------------------------------------

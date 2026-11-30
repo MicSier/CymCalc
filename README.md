@@ -155,4 +155,40 @@ See `examples/geometric_algebra.c`.
 
 The port reproduces the notebook's heat capacity table to within 1e-7 (median 3e-9). That is the size of the finite-difference noise in the original, which differs from the exact `sech(1/T)^2 / T^2` by as much.
 
+# Gaussian expectations
+The continuous-spin analogue of a trace. `expr_gauss(arena, "z")` takes `[q f]` from the stack and pushes the unevaluated expectation `E[z ~ N(0, q)](f)`, a node that binds `z` inside `f`. `expr_expectation(arena, f, "z", q)` builds it and evaluates it like `expr_simplify` does. `expr_simplify` uses closed forms where a rule applies:
+
+- linearity: sums split, and factors free of `z` come out
+- moments: `E[z^n] = (n-1)!! q^(n/2)`, and 0 for odd `n`
+- reweighting: `exp` of a quadratic in `z` shifts the mean and changes the variance of what remains
+- `erf(a + b z)`, `erf(b1 z) erf(b2 z)` and `erf(b z)^2` (the `asin` kernel)
+- `relu` and `step` of `c z` with `c` a number (half-line moments), and of any `c0 + c1 z` alone
+- `delta(c0 + c1 z)` times anything
+- odd integrands give 0
+- Stein's lemma, `E[z g] = q E[g']`, when the right side closes
+
+Anything else stays an expectation node: `expr_eval_numeric` integrates it with adaptive Gauss–Kronrod quadrature, starting with breakpoints at the kinks of `relu` and `step`. Nodes nest, so `expr_expectation2(arena, f, "z1", "z2", q11, q12, q22)` writes a bivariate Gaussian as `z2 = (q12/q11) z1 + w`, with `w` independent of `z1`.
+
+```c
+expr_symbol(&a, "z");
+expr_func(&a, FUNC_ERF);
+expr_number(&a, "2");
+ExprIndex phi2 = expr_pow(&a);                                    // erf(z)^2
+ExprIndex k = expr_expectation(&a, phi2, "z", expr_symbol(&a, "q"));
+// (2 * (pi ^ -1) * asin((2 * q * ((1 + (2 * q)) ^ -1))))
+```
+
+`expr_differentiate` treats an expectation as a function of everything free in it. The variance enters through Price's theorem in its Stein form, `d/dq E[f] = E[z f'] / (2q)`, which needs one derivative of `f` fewer than `E[f''] / 2` and so is exact for `relu`. `step` differentiates to `delta`. `expr_nsolve(arena, e, "q", lo, hi, names, values, n)` finds a root by Brent's method, as `FindRoot` does, for fixed points and critical lines.
+
+The new functions are `tanh`, `erf`, `asin`, `acos`, `relu`, `step` and `delta`, plus the symbol `pi` (`expr_pi`), which numeric evaluation reads as π.
+
+`examples/mean_field_rg.c` uses these for signal propagation through a deep network at infinite width, read as a renormalization group in depth. One layer maps the kernel `q -> sw2 E[phi(z)^2] + sb2`. Correlations follow the correlation map, whose slope at `c = 1` is `chi = sw2 E[phi'(z)^2]`. The example derives these for erf, tanh and ReLU. It also finds the order-to-chaos line `chi = 1` and shows the depth scale diverging across it. Its checks include `sw2 = pi/4` at `sb2 = 0` for erf and `sw2 = 2` for ReLU, and the slope of the correlation map against `chi`. It also compares ReLU's correlation map with the arc-cosine kernel.
+
+| Mathematica | cymcalc |
+|---|---|
+| `Expectation[f, z \[Distributed] NormalDistribution[0, Sqrt[q]]]` | `expr_expectation(a, f, "z", q)` |
+| the same over `BinormalDistribution` | `expr_expectation2` |
+| `FindRoot[e == 0, {q, lo, hi}]` | `expr_nsolve` |
+| `Erf`, `Tanh`, `ArcSin`, `Ramp`, `HeavisideTheta`, `DiracDelta`, `Pi` | `FUNC_ERF`, `FUNC_TANH`, `FUNC_ASIN`, `FUNC_RELU`, `FUNC_STEP`, `FUNC_DELTA`, `expr_pi` |
+
 Other operations: `expr_simplify`, `expr_expand`, `expr_compare` (the canonical order), `expr_differentiate`, `expr_integrate`, `expr_substitute`, `expr_eval_numeric`, `expr_equal`, `expr_print`, `expr_to_string`, `expr_print_tree` and `expr_print_stack`. `expr_differentiate` and `expr_integrate` return `INVALID_INDEX` and leave the stack unchanged when no rule applies. See `examples/` for more.

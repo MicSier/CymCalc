@@ -17,7 +17,7 @@
 #include "../cymcalc.h"
 #endif
 
-void setup_utf8_console() {
+void setup_utf8_console(void) {
 #ifdef _WIN32
     SetConsoleOutputCP(CP_UTF8);
 #endif
@@ -56,7 +56,7 @@ static const double mathematica_cw[30] = {
     0.1475356032483899,   0.13052183310158164, 0.11511215344484015, 0.10123306469396877,
     0.08879436919073624,  0.07769555478098727};
 
-int main() {
+int main(void) {
 
     setup_utf8_console();
     expr_arena_init(&a);
