@@ -393,6 +393,62 @@ int main() {
         expr_arena_clear(&a);
     }
 
+    printf("----------------------------------------------------\n");
+    printf(" Example: Substitution and exponentials\n");
+    printf("----------------------------------------------------\n");
+    {
+        // exp(x) exp(y) exp(-x) -> exp(y), exp(x)^3 -> exp(3 x)
+        expr_symbol(&a, "x");
+        expr_func(&a, FUNC_EXP);
+        expr_symbol(&a, "y");
+        expr_func(&a, FUNC_EXP);
+        expr_symbol(&a, "x");
+        expr_neg(&a);
+        expr_func(&a, FUNC_EXP);
+        show(&a, "exp(x) exp(y) exp(-x)", expr_simplify(&a, expr_mul(&a, 3)));
+        expr_symbol(&a, "x");
+        expr_func(&a, FUNC_EXP);
+        expr_number(&a, "3");
+        show(&a, "exp(x)^3", expr_simplify(&a, expr_pow(&a)));
+        expr_number(&a, "2");
+        expr_symbol(&a, "x");
+        expr_func(&a, FUNC_EXP);
+        expr_symbol(&a, "y");
+        expr_func(&a, FUNC_LOG);
+        expr_func(&a, FUNC_EXP);
+        show(&a, "2 exp(x) exp(log(y))", expr_simplify(&a, expr_mul(&a, 3)));
+
+        // f /. x -> y + 1
+        expr_symbol(&a, "x");
+        expr_number(&a, "2");
+        expr_pow(&a);
+        expr_symbol(&a, "x");
+        ExprIndex f = expr_add(&a, 2);
+        expr_symbol(&a, "y");
+        expr_number(&a, "1");
+        ExprIndex y1 = expr_add(&a, 2);
+        ExprIndex g = expr_replace(&a, f, "x", y1);
+        show(&a, "x^2 + x /. x -> y + 1", g);
+        show(&a, "  expanded", expr_expand(&a, g));
+
+        // simultaneous replacement swaps x and y
+        expr_symbol(&a, "x");
+        expr_symbol(&a, "y");
+        expr_number(&a, "2");
+        expr_pow(&a);
+        ExprIndex xy = expr_mul(&a, 2);
+        const char* names[2] = {"x", "y"};
+        ExprIndex vals[2];
+        vals[0] = expr_symbol(&a, "y");
+        vals[1] = expr_symbol(&a, "x");
+        show(&a, "x y^2 /. {x -> y, y -> x}", expr_simplify(&a, expr_replace_all(&a, xy, names, vals, 2)));
+
+        // numeric evaluation with bound symbols
+        double v[2] = {0.5, 2.0};
+        printf("x y^2 at x = 0.5, y = 2: %.6f\n", expr_eval_numeric_vars(&a, xy, names, v, 2));
+        expr_arena_clear(&a);
+    }
+
     expr_arena_destroy(&a);
     return 0;
 }

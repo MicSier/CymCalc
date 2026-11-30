@@ -268,6 +268,76 @@ int main() {
         expr_arena_clear(&a);
     }
 
+    printf("----------------------------------------------------\n");
+    printf(" Example: Linear systems and elementwise operations\n");
+    printf("----------------------------------------------------\n");
+    {
+        // a x + b y = e, c x + d y = f
+        const char* sys[] = {"a", "b", "c", "d"};
+        ExprIndex M = matrix(&a, 2, 2, sys);
+        const char* xy[] = {"x", "y"};
+        ExprIndex X = matrix(&a, 2, 1, xy);
+        const char* ef[] = {"e", "f"};
+        ExprIndex R = matrix(&a, 2, 1, ef);
+        expr_copy(&a, M);
+        expr_copy(&a, X);
+        expr_mul(&a, 2);
+        expr_copy(&a, R);
+        ExprIndex eqs = expr_sub(&a); // M x - r = 0
+        show(&a, "solve(M [x; y] = [e; f])", expr_solve_linear(&a, eqs, X));
+
+        // x + 2 y - z = 1, 2 x - y + 3 z = 7, -x + y + z = 2
+        const char* xyz[] = {"x", "y", "z"};
+        const char* rows[][4] = {{"1", "2", "-1", "1"}, {"2", "-1", "3", "7"}, {"-1", "1", "1", "2"}};
+        for (int i = 0; i < 3; i++) {
+            for (int j = 0; j < 3; j++) {
+                leaf(&a, rows[i][j]);
+                leaf(&a, xyz[j]);
+                expr_mul(&a, 2);
+            }
+            leaf(&a, rows[i][3]);
+            expr_neg(&a);
+            expr_add(&a, 4);
+        }
+        ExprIndex E3 = expr_vector(&a, 3);
+        show(&a, "solve 3x3", expr_solve_linear(&a, E3, matrix(&a, 3, 1, xyz)));
+
+        // 3 t - 6 = 0
+        expr_number(&a, "3");
+        expr_symbol(&a, "t");
+        expr_mul(&a, 2);
+        expr_number(&a, "-6");
+        ExprIndex lin = expr_add(&a, 2);
+        show(&a, "solve(3 t - 6 = 0, t)", expr_solve_linear(&a, lin, expr_symbol(&a, "t")));
+
+        // x + y = 1, 2 x + 2 y = 3 has no unique solution
+        expr_symbol(&a, "x");
+        expr_symbol(&a, "y");
+        expr_number(&a, "-1");
+        expr_add(&a, 3);
+        expr_number(&a, "2");
+        expr_symbol(&a, "x");
+        expr_mul(&a, 2);
+        expr_number(&a, "2");
+        expr_symbol(&a, "y");
+        expr_mul(&a, 2);
+        expr_number(&a, "-3");
+        expr_add(&a, 3);
+        ExprIndex sing = expr_vector(&a, 2);
+        printf("solve(x + y = 1, 2x + 2y = 3): %s\n",
+               expr_solve_linear(&a, sing, matrix(&a, 2, 1, xy)) == INVALID_INDEX ? "singular" : "solved");
+
+        // entrywise operations
+        const char* p[] = {"a", "b", "c"};
+        const char* q[] = {"x", "2", "0"};
+        ExprIndex Pv = matrix(&a, 3, 1, p), Qv = matrix(&a, 3, 1, q);
+        show(&a, "hadamard([a; b; c], [x; 2; 0])", expr_hadamard(&a, Pv, Qv));
+        show(&a, "elementwise(exp, [x; 2; 0])", expr_elementwise(&a, Qv, FUNC_EXP));
+        show(&a, "total([a; b; c])", expr_total(&a, Pv));
+        show(&a, "total(hadamard(p, exp(q)))", expr_total(&a, expr_hadamard(&a, Pv, expr_elementwise(&a, Qv, FUNC_EXP))));
+        expr_arena_clear(&a);
+    }
+
     expr_arena_destroy(&a);
     return 0;
 }

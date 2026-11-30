@@ -159,6 +159,10 @@ ExprIndex expr_jacobian(ExprArena* arena, ExprIndex f, ExprIndex vars); // m x n
 ExprIndex expr_gradient(ExprArena* arena, ExprIndex f, ExprIndex vars); // n x 1, f scalar
 ExprIndex expr_hessian(ExprArena* arena, ExprIndex f, ExprIndex vars);  // n x n, f scalar
 void expr_eval_numeric_matrix(const ExprArena* arena, ExprIndex m, double* out); // row-major
+// Elementwise operations (Mathematica's Listable arithmetic)
+ExprIndex expr_hadamard(ExprArena* arena, ExprIndex A, ExprIndex B);       // entrywise product
+ExprIndex expr_elementwise(ExprArena* arena, ExprIndex m, FuncType f);     // f applied to each entry
+ExprIndex expr_total(ExprArena* arena, ExprIndex m);                       // sum of the entries
 
 //-----------------------------------------------
 // Geometric algebra
@@ -245,8 +249,22 @@ ExprIndex expr_integrate(ExprArena* arena, ExprIndex e, const char* var);
 
 // Substitute symbol -> number.
 ExprIndex expr_substitute(ExprArena* arena, ExprIndex e, const char* symbol, const char* value_str);
+// Replace symbols by expressions (like Mathematica's /.). expr_replace_all
+// substitutes simultaneously, so values may mention the replaced symbols.
+// The result is not simplified.
+ExprIndex expr_replace(ExprArena* arena, ExprIndex e, const char* symbol, ExprIndex value);
+ExprIndex expr_replace_all(ExprArena* arena, ExprIndex e, const char** symbols, const ExprIndex* values, size_t n);
+
+// Solve a square linear system. eqs: one expression or a vector of
+// expressions, each meaning "= 0"; vars: a symbol or a vector of symbols.
+// Returns the solution vector (a scalar for one equation in one symbol), or
+// INVALID_INDEX if the system is singular. Stops if an equation is not linear.
+ExprIndex expr_solve_linear(ExprArena* arena, ExprIndex eqs, ExprIndex vars);
 
 double expr_eval_numeric(const ExprArena* arena, ExprIndex e);
+// Evaluate with symbols bound to doubles, like N[e /. {x -> 0.2}].
+double expr_eval_numeric_vars(const ExprArena* arena, ExprIndex e,
+                              const char** symbols, const double* values, size_t n);
 
 //-----------------------------------------------
 // Printing
@@ -1024,7 +1042,62 @@ ExprIndex expr_substitute(ExprArena* a, ExprIndex root, const char* symbol, cons
     return a->used - 1;
 }
 
+static double cc_eval_numeric(const ExprArena* a, ExprIndex root, const char** names,
+                              const double* bound, size_t nbound);
+
+// Push a copy of root with symbols replaced by expressions, or INVALID_INDEX
+// (stack unchanged) when a replaced symbol is bound by a derivative or integral.
+static ExprIndex cc_replace(ExprArena* a, ExprIndex root, const char** names, const ExprIndex* values, size_t n) {
+    size_t mark = expr_mark(a);
+    ExprIndex s = expr_start(a, root);
+    for (ExprIndex i = s; i <= root; i++) {
+        Expr e = *cc_node(a, i);
+        size_t k = n;
+        if (e.type == EXPR_SYMBOL || e.type == EXPR_DIFF || e.type == EXPR_INT)
+            for (k = 0; k < n && strcmp(names[k], cc_sym(a, i)) != 0; k++) {}
+        if (k < n && e.type == EXPR_SYMBOL) {
+            expr_copy(a, values[k]);
+        } else if (k < n) {
+            fprintf(stderr, "Cannot replace %s inside an unevaluated %s over %s; simplify first.\n",
+                    names[k], e.type == EXPR_DIFF ? "derivative" : "integral", names[k]);
+            expr_reset(a, mark);
+            return INVALID_INDEX;
+        } else {
+            if (e.type == EXPR_NUMBER) {
+                uint32_t slot = cc_new_num(a);
+                mpq_set(cc_numslot(a, slot), cc_numslot(a, e.ctx));
+                e.ctx = slot;
+            } else if (cc_has_sym(e.type)) {
+                e.ctx = cc_new_sym(a, cc_sym(a, i));
+            }
+            cc_push_node(a, e.type, e.ctx);
+        }
+    }
+    return a->used - 1;
+}
+
+ExprIndex expr_replace_all(ExprArena* a, ExprIndex e, const char** symbols, const ExprIndex* values, size_t n) {
+    if (e == INVALID_INDEX) return INVALID_INDEX;
+    for (size_t k = 0; k < n; k++)
+        if (values[k] == INVALID_INDEX) return INVALID_INDEX;
+    return cc_replace(a, e, symbols, values, n);
+}
+
+ExprIndex expr_replace(ExprArena* a, ExprIndex e, const char* symbol, ExprIndex value) {
+    return expr_replace_all(a, e, &symbol, &value, 1);
+}
+
 double expr_eval_numeric(const ExprArena* a, ExprIndex root) {
+    return cc_eval_numeric(a, root, NULL, NULL, 0);
+}
+
+double expr_eval_numeric_vars(const ExprArena* a, ExprIndex root, const char** names,
+                              const double* values, size_t n) {
+    return cc_eval_numeric(a, root, names, values, n);
+}
+
+static double cc_eval_numeric(const ExprArena* a, ExprIndex root, const char** names,
+                              const double* bound, size_t nbound) {
     if (root == INVALID_INDEX || root >= a->used) {
         fprintf(stderr, "expr_eval_numeric called with NULL expression.\n");
         exit(1);
@@ -1041,9 +1114,17 @@ double expr_eval_numeric(const ExprArena* a, ExprIndex root) {
             case EXPR_NUMBER:
                 vals[top++] = mpq_get_d(cc_numslot(a, e->ctx));
                 break;
-            case EXPR_SYMBOL:
-                fprintf(stderr, "Cannot evaluate expression with free symbol: %s\n", (*cc_symslot(a, e->ctx)));
-                exit(1);
+            case EXPR_SYMBOL: {
+                const char* name = *cc_symslot(a, e->ctx);
+                size_t k = 0;
+                while (k < nbound && strcmp(names[k], name) != 0) k++;
+                if (k == nbound) {
+                    fprintf(stderr, "Cannot evaluate expression with free symbol: %s\n", name);
+                    exit(1);
+                }
+                vals[top++] = bound[k];
+                break;
+            }
             case EXPR_ADD:
             case EXPR_MUL: {
                 uint32_t n = e->ctx;
@@ -1599,7 +1680,8 @@ int expr_compare(const ExprArena* a, ExprIndex u, ExprIndex v) {
 //   - a coefficient times a lone sum is distributed: 2*(1 + x) -> 2 + 2*x
 //   - x^0 -> 1, x^1 -> x, 1^x -> 1, 0^c -> 0 for c > 0, c^n folded for rational
 //     c and integer n, c^(p/q) folded when c is an exact q-th power, and for integer n: (x^a)^n -> x^(a*n), (x*y)^n -> x^n * y^n
-//   - sin(0), cos(0), exp(0), log(1) fold; exp(log(u)) -> u, log(exp(u)) -> u
+//   - sin(0), cos(0), exp(0), log(1) fold; exp(log(u)) -> u, log(exp(u)) -> u;
+//     exp(u) * exp(v) -> exp(u + v) and exp(u)^n -> exp(n u) for integer n
 // Two inputs that differ only in the order of operands of sums and products
 // simplify to identical expressions.
 
@@ -1862,11 +1944,32 @@ static ExprIndex cc_canon_mul(ExprArena* a, const ExprIndex* ops, size_t n_ops) 
     mpq_t coeff;
     mpq_init(coeff);
     mpq_set_ui(coeff, 1, 1);
+    CcList expf = {NULL, 0, 0}; // exp(u) factors, merged into one below
+    bool again = false;
+
+#define CC_ADD_FACTOR(F)                         \
+    do {                                         \
+        ExprIndex f_ = (F);                      \
+        orig[m] = f_;                            \
+        if (cc_is(a, f_, EXPR_POW)) {            \
+            base[m] = expr_child(a, f_, 0);      \
+            ex[m] = f_ - 1;                      \
+        } else {                                 \
+            base[m] = f_;                        \
+            ex[m] = INVALID_INDEX;               \
+        }                                        \
+        ids[m] = m;                              \
+        m++;                                     \
+    } while (0)
 
     for (size_t k = 0; k < nf; k++) {
         ExprIndex f = fs.items[k];
         if (cc_is(a, f, EXPR_NUMBER)) {
             mpq_mul(coeff, coeff, *cc_num(a, f));
+            continue;
+        }
+        if (cc_is(a, f, EXPR_FUNC) && cc_node(a, f)->ctx == FUNC_EXP) {
+            cc_list_push(&expf, f);
             continue;
         }
         if (cc_is(a, f, EXPR_ADD)) {
@@ -1882,22 +1985,29 @@ static ExprIndex cc_canon_mul(ExprArena* a, const ExprIndex* ops, size_t n_ops) 
             }
             mpq_clear(content);
         }
-        orig[m] = f;
-        if (cc_is(a, f, EXPR_POW)) {
-            base[m] = expr_child(a, f, 0);
-            ex[m] = f - 1;
-        } else {
-            base[m] = f;
-            ex[m] = INVALID_INDEX;
-        }
-        ids[m] = m;
-        m++;
+        CC_ADD_FACTOR(f);
     }
     cc_list_free(&fs);
 
+    // exp(u) * exp(v) -> exp(u + v)
+    if (expf.n == 1) {
+        CC_ADD_FACTOR(expf.items[0]);
+    } else if (expf.n > 1) {
+        for (size_t k = 0; k < expf.n; k++) expf.items[k] -= 1; // the arguments
+        cc_canon_add(a, expf.items, expf.n);
+        ExprIndex e = cc_simplify(a, cc_push_node(a, EXPR_FUNC, FUNC_EXP));
+        if (cc_is(a, e, EXPR_NUMBER)) {
+            mpq_mul(coeff, coeff, *cc_num(a, e));
+        } else {
+            if (!(cc_is(a, e, EXPR_FUNC) && cc_node(a, e)->ctx == FUNC_EXP)) again = true; // exp(log u) -> u
+            CC_ADD_FACTOR(e);
+        }
+    }
+    cc_list_free(&expf);
+#undef CC_ADD_FACTOR
+
     // Merge like bases by adding exponents.
     CcList R = {NULL, 0, 0};
-    bool again = false;
     if (mpq_sgn(coeff) != 0) {
         cc_sort_ids(a, ids, m, base);
         for (size_t j = 0; j < m;) {
@@ -2042,6 +2152,13 @@ static ExprIndex cc_simplify_pow(ExprArena* a, ExprIndex B, ExprIndex X) {
         parts[1] = cc_simplify_pow(a, cc_push_scaled_sum(a, B, content), X);
         mpq_clear(content);
         r = cc_canon_mul(a, parts, 2);
+    } else if (x_int && cc_is(a, B, EXPR_FUNC) && cc_node(a, B)->ctx == FUNC_EXP) {
+        // exp(u)^n -> exp(n u)
+        ExprIndex prod[2];
+        prod[0] = X;
+        prod[1] = B - 1;
+        cc_canon_mul(a, prod, 2);
+        r = cc_simplify(a, cc_push_node(a, EXPR_FUNC, FUNC_EXP));
     } else if (x_int && cc_is(a, B, EXPR_POW)) {
         // (x^e)^n -> x^(e*n)
         ExprIndex prod[2];
@@ -2834,6 +2951,108 @@ void expr_eval_numeric_matrix(const ExprArena* a, ExprIndex M, double* out) {
     uint32_t n = expr_arity(a, M);
     for (uint32_t k = 0; k < n; k++) out[k] = expr_eval_numeric(a, ent[k]);
     free(ent);
+}
+
+ExprIndex expr_hadamard(ExprArena* a, ExprIndex A, ExprIndex B) {
+    if (A == INVALID_INDEX || B == INVALID_INDEX) return INVALID_INDEX;
+    size_t mark = expr_mark(a);
+    ExprIndex sa = cc_matrix_arg(a, A, "expr_hadamard"), sb = cc_matrix_arg(a, B, "expr_hadamard");
+    if (cc_node(a, sa)->ctx != cc_node(a, sb)->ctx) cc_die_shapes("expr_hadamard shape mismatch", a, sa, sb);
+    ExprIndex* ea = cc_entries(a, sa);
+    ExprIndex* eb = cc_entries(a, sb);
+    uint32_t n = expr_arity(a, sa);
+    for (uint32_t k = 0; k < n; k++) {
+        ExprIndex pair[2];
+        pair[0] = ea[k];
+        pair[1] = eb[k];
+        cc_canon_mul(a, pair, 2); // each entry lands right after the previous one
+    }
+    free(ea);
+    free(eb);
+    return cc_finish(a, mark, cc_push_node(a, EXPR_MATRIX, cc_node(a, sa)->ctx));
+}
+
+ExprIndex expr_elementwise(ExprArena* a, ExprIndex M, FuncType f) {
+    if (M == INVALID_INDEX) return INVALID_INDEX;
+    size_t mark = expr_mark(a);
+    ExprIndex s = cc_matrix_arg(a, M, "expr_elementwise");
+    ExprIndex* ent = cc_entries(a, s);
+    uint32_t n = expr_arity(a, s);
+    for (uint32_t k = 0; k < n; k++) {
+        size_t m = expr_mark(a);
+        expr_copy(a, ent[k]);
+        expr_keep(a, m, cc_simplify(a, cc_push_node(a, EXPR_FUNC, (uint32_t)f)));
+    }
+    free(ent);
+    return cc_finish(a, mark, cc_push_node(a, EXPR_MATRIX, cc_node(a, s)->ctx));
+}
+
+ExprIndex expr_total(ExprArena* a, ExprIndex M) {
+    if (M == INVALID_INDEX) return INVALID_INDEX;
+    size_t mark = expr_mark(a);
+    ExprIndex s = cc_matrix_arg(a, M, "expr_total");
+    ExprIndex* ent = cc_entries(a, s);
+    ExprIndex r = cc_canon_add(a, ent, expr_arity(a, s));
+    free(ent);
+    return cc_finish(a, mark, r);
+}
+
+ExprIndex expr_solve_linear(ExprArena* a, ExprIndex eqs, ExprIndex vars) {
+    if (eqs == INVALID_INDEX || vars == INVALID_INDEX) return INVALID_INDEX;
+    size_t mark = expr_mark(a);
+    ExprIndex se = cc_simplify(a, eqs), sv = cc_simplify(a, vars);
+    bool scalar = !cc_is(a, se, EXPR_MATRIX) && !cc_is(a, sv, EXPR_MATRIX);
+    uint32_t n, neq = 1;
+    const char** names = cc_var_names(a, sv, &n, "expr_solve_linear");
+    ExprIndex* eq = &se;
+    if (cc_is(a, se, EXPR_MATRIX)) {
+        neq = cc_vector_len(a, se, "expr_solve_linear");
+        eq = cc_entries(a, se);
+    }
+    if (neq != n) cc_die("expr_solve_linear: need as many equations as unknowns");
+
+    // Coefficients d eq_i / d x_j, which must not depend on any unknown.
+    for (uint32_t i = 0; i < n; i++) {
+        for (uint32_t j = 0; j < n; j++) {
+            size_t m = expr_mark(a);
+            expr_copy(a, eq[i]);
+            ExprIndex c = cc_simplify(a, cc_push_node(a, EXPR_DIFF, cc_new_sym(a, names[j])));
+            for (uint32_t k = 0; k < n; k++) {
+                if (cc_contains(a, c, EXPR_SYMBOL, names[k])) {
+                    fprintf(stderr, "cymcalc: expr_solve_linear: equation %u is not linear in %s\n", i + 1, names[k]);
+                    exit(1);
+                }
+            }
+            expr_keep(a, m, c);
+        }
+    }
+    ExprIndex A = cc_push_node(a, EXPR_MATRIX, CC_MAT_CTX(n, n));
+
+    // Right-hand side: -eq_i with every unknown set to 0.
+    for (uint32_t i = 0; i < n; i++) {
+        size_t m = expr_mark(a);
+        ExprIndex* zeros = (ExprIndex*)cc_alloc(n, sizeof(ExprIndex));
+        ExprIndex z = cc_push_num_si(a, 0, 1);
+        for (uint32_t k = 0; k < n; k++) zeros[k] = z;
+        ExprIndex r0 = cc_simplify(a, cc_replace(a, eq[i], names, zeros, n));
+        free(zeros);
+        ExprIndex pair[2];
+        pair[0] = cc_push_num_si(a, -1, 1);
+        pair[1] = r0;
+        expr_keep(a, m, cc_canon_mul(a, pair, 2));
+    }
+    ExprIndex b = cc_push_node(a, EXPR_MATRIX, CC_MAT_CTX(n, 1));
+
+    if (eq != &se) free(eq);
+    free((void*)names);
+    ExprIndex Ai = cc_inverse(a, A);
+    if (Ai == INVALID_INDEX) {
+        expr_reset(a, mark);
+        return INVALID_INDEX;
+    }
+    ExprIndex x = cc_mat_mul2(a, Ai, b);
+    if (scalar) x = x - 1; // the single entry
+    return cc_finish(a, mark, x);
 }
 
 //-----------------------------------------------
