@@ -90,3 +90,13 @@ expand((x+y)^2 - x^2 - 2xy - y^2) = 0
 expand((a - b) * (a + b)) = ((a ^ 2) + (-1 * (b ^ 2)))
 expand((1 + x)^-2) = ((1 + (2 * x) + (x ^ 2)) ^ -1)
 expand(sin(x + 1) * (2 + y)) = ((2 * sin((1 + x))) + (y * sin((1 + x))))
+----------------------------------------------------
+ Example: Substitution and exponentials
+----------------------------------------------------
+exp(x) exp(y) exp(-x) = exp(y)
+exp(x)^3 = exp((3 * x))
+2 exp(x) exp(log(y)) = (2 * y * exp(x))
+x^2 + x /. x -> y + 1 = (((y + 1) ^ 2) + (y + 1))
+  expanded = (2 + (3 * y) + (y ^ 2))
+x y^2 /. {x -> y, y -> x} = ((x ^ 2) * y)
+x y^2 at x = 0.5, y = 2: 2.000000
