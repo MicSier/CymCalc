@@ -305,6 +305,9 @@ void expr_print(const ExprArena* arena, ExprIndex idx);
 void expr_fprint(FILE* f, const ExprArena* arena, ExprIndex idx);
 // Infix notation; the returned string is heap-allocated. Caller must free it.
 char* expr_to_string(const ExprArena* arena, ExprIndex idx);
+// LaTeX as a formula is written by hand: x - \frac{y}{2} for (x + (-1/2 * y)).
+// No math delimiters; heap-allocated, caller must free it.
+char* expr_to_latex(const ExprArena* arena, ExprIndex idx);
 void expr_print_tree(const ExprArena* arena, ExprIndex idx);
 // Raw postfix dump of the whole stack, for debugging.
 void expr_print_stack(const ExprArena* arena);
@@ -4768,6 +4771,365 @@ ExprIndex expr_ga_to_vector(ExprArena* a, ExprIndex A) {
     }
     cc_terms_free(&T);
     return cc_finish(a, mark, cc_push_node(a, EXPR_MATRIX, CC_MAT_CTX(a->ga_dim, 1)));
+}
+
+//-----------------------------------------------
+// LaTeX
+//-----------------------------------------------
+// expr_to_latex changes notation, never the expression: terms and factors
+// keep their order. Nested sums and products are written flat, the numbers of
+// a product are multiplied into one coefficient, factors with a negative
+// exponent go under a fraction bar, and a negative term turns + into -.
+
+static void cc_tex(const ExprArena* a, ExprIndex i, CcStr* s, int neg, bool inl);
+
+static const char* const cc_greek[] = {
+    "alpha", "beta", "gamma", "delta", "epsilon", "varepsilon", "zeta", "eta", "theta", "vartheta",
+    "iota", "kappa", "lambda", "mu", "nu", "xi", "pi", "varpi", "rho", "varrho", "sigma", "varsigma",
+    "tau", "upsilon", "phi", "varphi", "chi", "psi", "omega",
+    "Gamma", "Delta", "Theta", "Lambda", "Xi", "Pi", "Sigma", "Upsilon", "Phi", "Psi", "Omega", NULL
+};
+
+// n characters of a name: a Greek letter becomes its command; other names
+// longer than a letter are one word in italics when `word` is set.
+static void cc_tex_word(CcStr* s, const char* w, size_t n, bool word) {
+    bool greek = false;
+    for (const char* const* g = cc_greek; *g && !greek; g++) greek = strlen(*g) == n && strncmp(*g, w, n) == 0;
+    bool italic = word && !greek && n > 1;
+    cc_str_put(s, greek ? "\\" : italic ? "\\mathit{" : "");
+    for (size_t k = 0; k < n; k++) {
+        char c[3] = {'\\', w[k], 0};
+        cc_str_put(s, strchr("#$%&{}_", w[k]) ? c : c + 1);
+    }
+    if (italic) cc_str_put(s, "}");
+}
+
+// x, \alpha, \mathit{eps}; x1 and x_1 -> x_{1}, sigma_w -> \sigma_{w}, K' -> K'.
+// A name that starts with a backslash is LaTeX already.
+static void cc_tex_name(CcStr* s, const char* name) {
+    if (name[0] == '\\') {
+        cc_str_put(s, name);
+        return;
+    }
+    size_t n = strlen(name), base = 0;
+    while (n > 0 && name[n - 1] == '\'') n--;
+    while (base < n && name[base] != '_') base++;
+    if (base == n) // no underscore: trailing digits are the subscript
+        while (base > 0 && name[base - 1] >= '0' && name[base - 1] <= '9') base--;
+    if (base == 0) base = n;
+    cc_tex_word(s, name, base, true);
+    size_t sub = base < n && name[base] == '_' ? base + 1 : base;
+    if (sub < n) {
+        cc_str_put(s, "_{");
+        cc_tex_word(s, name + sub, n - sub, false);
+        cc_str_put(s, "}");
+    }
+    cc_str_put(s, name + n); // primes
+}
+
+static const char* cc_tex_func(FuncType f) {
+    switch (f) {
+        case FUNC_SIN: return "\\sin";
+        case FUNC_COS: return "\\cos";
+        case FUNC_LOG: return "\\log";
+        case FUNC_TANH: return "\\tanh";
+        case FUNC_ERF: return "\\operatorname{erf}";
+        case FUNC_ASIN: return "\\arcsin";
+        case FUNC_ACOS: return "\\arccos";
+        case FUNC_RELU: return "\\operatorname{relu}";
+        case FUNC_STEP: return "\\Theta";
+        case FUNC_DELTA: return "\\delta";
+        default: return "\\operatorname{unknown}";
+    }
+}
+
+static void cc_tex_mpz(CcStr* s, mpz_srcptr z) {
+    char* t = mpz_get_str(NULL, 10, z);
+    cc_str_put(s, t);
+    void (*gmp_free)(void*, size_t);
+    mp_get_memory_functions(NULL, NULL, &gmp_free);
+    gmp_free(t, strlen(t) + 1);
+}
+
+// Fractions are \frac{p}{q}, or p/q in a superscript or subscript (inl).
+static void cc_tex_number(CcStr* s, mpq_srcptr q, bool neg, bool inl) {
+    if (mpq_sgn(q) != 0 && (mpq_sgn(q) < 0) != neg) cc_str_put(s, "-");
+    mpz_t p;
+    mpz_init(p);
+    mpz_abs(p, mpq_numref(q));
+    bool whole = mpz_cmp_ui(mpq_denref(q), 1) == 0;
+    if (!whole && !inl) cc_str_put(s, "\\frac{");
+    cc_tex_mpz(s, p);
+    if (!whole) {
+        cc_str_put(s, inl ? "/" : "}{");
+        cc_tex_mpz(s, mpq_denref(q));
+        if (!inl) cc_str_put(s, "}");
+    }
+    mpz_clear(p);
+}
+
+static void cc_tex_flatten(const ExprArena* a, CcList* l, ExprIndex i, ExprType t) {
+    if (!cc_is(a, i, t)) {
+        cc_list_push(l, i);
+        return;
+    }
+    ExprIndex buf[CC_KIDS_INLINE];
+    uint32_t n;
+    ExprIndex* kids = cc_kids(a, i, &n, buf);
+    for (uint32_t k = 0; k < n; k++) cc_tex_flatten(a, l, kids[k], t);
+    cc_kids_free(kids, buf);
+}
+
+// Is i written with a leading minus: a negative number or a product with a
+// negative coefficient?
+static bool cc_tex_negative(const ExprArena* a, ExprIndex i) {
+    if (cc_is(a, i, EXPR_NUMBER)) return mpq_sgn(*cc_num(a, i)) < 0;
+    if (!cc_is(a, i, EXPR_MUL)) return false;
+    CcList f = {NULL, 0, 0};
+    cc_tex_flatten(a, &f, i, EXPR_MUL);
+    int sign = 1;
+    for (size_t k = 0; k < f.n; k++)
+        if (cc_is(a, f.items[k], EXPR_NUMBER)) sign *= mpq_sgn(*cc_num(a, f.items[k]));
+    cc_list_free(&f);
+    return sign < 0;
+}
+
+// Does the power i go under a fraction bar? Not when its base holds matrices
+// or blades, which don't commute: M^{-1} stays.
+static bool cc_tex_over(const ExprArena* a, ExprIndex i) {
+    if (!cc_is(a, i, EXPR_POW) || !cc_tex_negative(a, i - 1)) return false;
+    ExprIndex base = expr_start(a, i - 1) - 1;
+    return !cc_contains(a, base, EXPR_MATRIX, NULL) && !cc_contains(a, base, EXPR_BLADE, NULL);
+}
+
+// i in brackets, with \left \right around anything taller than a line.
+static void cc_tex_group(const ExprArena* a, ExprIndex i, CcStr* s, bool inl, const char* open, const char* close) {
+    CcStr t = {NULL, 0, 0};
+    cc_str_put(&t, "");
+    cc_tex(a, i, &t, 0, inl);
+    bool tall = strstr(t.data, "\\frac") || strstr(t.data, "\\begin") || strstr(t.data, "\\int") || strstr(t.data, "\\left");
+    cc_str_put(s, tall ? "\\left" : "");
+    cc_str_put(s, open);
+    cc_str_put(s, t.data);
+    cc_str_put(s, tall ? "\\right" : "");
+    cc_str_put(s, close);
+    free(t.data);
+}
+
+// b^e, or b^{-e} when flip: \sqrt{b} and \sqrt[n]{b} for e = 1/n, \sin^{2}(x).
+static void cc_tex_power(const ExprArena* a, ExprIndex b, ExprIndex e, bool flip, CcStr* s, bool inl) {
+    if (cc_is(a, e, EXPR_NUMBER)) {
+        mpq_t r;
+        mpq_init(r);
+        mpq_set(r, *cc_num(a, e));
+        if (flip) mpq_neg(r, r);
+        bool root = mpz_cmp_ui(mpq_numref(r), 1) == 0 && mpz_cmp_ui(mpq_denref(r), 1) > 0 && mpz_fits_ulong_p(mpq_denref(r));
+        unsigned long n = root ? mpz_get_ui(mpq_denref(r)) : 0;
+        FuncType f = cc_is(a, b, EXPR_FUNC) ? (FuncType)cc_node(a, b)->ctx : FUNC_EXP;
+        bool fpow = (f == FUNC_SIN || f == FUNC_COS || f == FUNC_TANH || f == FUNC_LOG || f == FUNC_ERF) &&
+                    mpz_cmp_ui(mpq_denref(r), 1) == 0 && mpq_sgn(r) > 0;
+        mpq_clear(r);
+        if (root) {
+            char buf[32] = "\\sqrt{";
+            if (n > 2) snprintf(buf, sizeof(buf), "\\sqrt[%lu]{", n);
+            cc_str_put(s, buf);
+            cc_tex(a, b, s, 0, inl);
+            cc_str_put(s, "}");
+            return;
+        }
+        if (fpow) {
+            cc_str_put(s, cc_tex_func(f));
+            cc_str_put(s, "^{");
+            cc_tex(a, e, s, flip ? 2 : 0, true);
+            cc_str_put(s, "}");
+            cc_tex_group(a, b - 1, s, inl, "(", ")");
+            return;
+        }
+    }
+    bool bare = cc_is(a, b, EXPR_SYMBOL) || cc_is(a, b, EXPR_MATRIX) || cc_is(a, b, EXPR_BLADE) ||
+                (cc_is(a, b, EXPR_NUMBER) && mpq_sgn(*cc_num(a, b)) >= 0 && mpz_cmp_ui(mpq_denref(*cc_num(a, b)), 1) == 0);
+    if (bare) cc_tex(a, b, s, 0, inl);
+    else cc_tex_group(a, b, s, inl, "(", ")");
+    cc_str_put(s, "^{");
+    cc_tex(a, e, s, flip ? 2 : 0, true);
+    cc_str_put(s, "}");
+}
+
+// One side of a fraction (or a whole product): the number n unless it is 1,
+// then the factors side by side, with \cdot before one that starts with a
+// digit. Factors of the denominator (over) are powers written with -e.
+// `alone`: nothing else stands next to these parts, so a lone sum needs no brackets.
+static void cc_tex_side(const ExprArena* a, CcStr* s, mpz_srcptr n, const CcList* l, bool over, bool alone, bool inl) {
+    bool num = mpz_cmp_ui(n, 1) != 0 || l->n == 0;
+    size_t parts = num + l->n;
+    bool wrap = inl && over && parts > 1; // 1/(2 x)
+    cc_str_put(s, wrap ? "(" : "");
+    if (num) cc_tex_mpz(s, n);
+    for (size_t k = 0; k < l->n; k++) {
+        ExprIndex x = l->items[k];
+        CcStr t = {NULL, 0, 0};
+        cc_str_put(&t, "");
+        if (over && !cc_is_num_si(a, x - 1, -1)) {
+            cc_tex_power(a, expr_start(a, x - 1) - 1, x - 1, true, &t, inl);
+        } else {
+            if (over) x = expr_start(a, x - 1) - 1; // b^-1 -> b
+            bool sum = cc_is(a, x, EXPR_ADD) || cc_is(a, x, EXPR_MUL) || cc_tex_negative(a, x);
+            bool op = cc_is(a, x, EXPR_INT) || cc_is(a, x, EXPR_DIFF) || cc_is(a, x, EXPR_GAUSS);
+            if ((sum && (!alone || parts > 1)) || (op && k + 1 < l->n)) cc_tex_group(a, x, &t, inl, "(", ")");
+            else cc_tex(a, x, &t, 0, inl);
+        }
+        if (num || k > 0) cc_str_put(s, t.data[0] >= '0' && t.data[0] <= '9' ? " \\cdot " : " ");
+        cc_str_put(s, t.data);
+        free(t.data);
+    }
+    cc_str_put(s, wrap ? ")" : "");
+}
+
+// A product, or a power that goes under a fraction bar: -\frac{3 x}{2 y^{2}}.
+// neg: write -i; 1 when the caller already wrote the minus, 2 when it shows nowhere.
+static void cc_tex_product(const ExprArena* a, ExprIndex i, CcStr* s, int neg, bool inl) {
+    CcList f = {NULL, 0, 0}, num = {NULL, 0, 0}, den = {NULL, 0, 0};
+    cc_tex_flatten(a, &f, i, EXPR_MUL);
+    mpq_t c;
+    mpq_init(c);
+    mpq_set_si(c, neg ? -1 : 1, 1);
+    bool keep = false; // matrices and blades keep a fraction in front: \frac{1}{2} e_{12}
+    for (size_t k = 0; k < f.n; k++) {
+        ExprIndex x = f.items[k];
+        if (cc_is(a, x, EXPR_NUMBER)) mpq_mul(c, c, *cc_num(a, x));
+        else cc_list_push(cc_tex_over(a, x) ? &den : &num, x);
+        keep |= cc_is(a, x, EXPR_MATRIX) || cc_is(a, x, EXPR_BLADE);
+    }
+    bool minus = mpq_sgn(c) < 0;
+    if (minus) {
+        cc_str_put(s, "-");
+        mpq_neg(c, c);
+    }
+    if (keep && den.n == 0 && mpz_cmp_ui(mpq_denref(c), 1) != 0) {
+        cc_tex_number(s, c, false, inl);
+        cc_str_put(s, " ");
+        mpq_set_ui(c, 1, 1);
+    }
+    if (den.n == 0 && mpz_cmp_ui(mpq_denref(c), 1) == 0) {
+        cc_tex_side(a, s, mpq_numref(c), &num, false, !minus && neg != 1, inl);
+    } else { // with a slash, sums need brackets: (1 + x)/2
+        cc_str_put(s, inl ? "" : "\\frac{");
+        cc_tex_side(a, s, mpq_numref(c), &num, false, !inl, inl);
+        cc_str_put(s, inl ? "/" : "}{");
+        cc_tex_side(a, s, mpq_denref(c), &den, true, !inl, inl);
+        cc_str_put(s, inl ? "" : "}");
+    }
+    mpq_clear(c);
+    cc_list_free(&f);
+    cc_list_free(&num);
+    cc_list_free(&den);
+}
+
+static void cc_tex(const ExprArena* a, ExprIndex i, CcStr* s, int neg, bool inl) {
+    const Expr* e = cc_node(a, i);
+    if (e->type == EXPR_NUMBER) {
+        cc_tex_number(s, *cc_num(a, i), neg != 0, inl);
+        return;
+    }
+    if (e->type == EXPR_MUL || cc_tex_over(a, i)) {
+        cc_tex_product(a, i, s, neg, inl);
+        return;
+    }
+    if (neg) { // not reached: callers negate only numbers and products
+        cc_str_put(s, neg == 2 ? "-" : "");
+        cc_tex_group(a, i, s, inl, "(", ")");
+        return;
+    }
+    switch (e->type) {
+        case EXPR_SYMBOL:
+            cc_tex_name(s, cc_sym(a, i));
+            break;
+        case EXPR_ADD: {
+            CcList t = {NULL, 0, 0};
+            cc_tex_flatten(a, &t, i, EXPR_ADD);
+            if (t.n == 0) cc_str_put(s, "0");
+            for (size_t k = 0; k < t.n; k++) {
+                bool m = cc_tex_negative(a, t.items[k]);
+                cc_str_put(s, m ? (k ? " - " : "-") : (k ? " + " : ""));
+                cc_tex(a, t.items[k], s, m, inl);
+            }
+            cc_list_free(&t);
+            break;
+        }
+        case EXPR_POW:
+            cc_tex_power(a, expr_start(a, i - 1) - 1, i - 1, false, s, inl);
+            break;
+        case EXPR_FUNC:
+            if (e->ctx == FUNC_EXP) {
+                cc_str_put(s, "e^{");
+                cc_tex(a, i - 1, s, 0, true);
+                cc_str_put(s, "}");
+            } else {
+                cc_str_put(s, cc_tex_func((FuncType)e->ctx));
+                cc_tex_group(a, i - 1, s, inl, "(", ")");
+            }
+            break;
+        case EXPR_DIFF:
+            cc_str_put(s, "\\frac{d}{d");
+            cc_tex_name(s, cc_sym(a, i));
+            cc_str_put(s, "}");
+            cc_tex_group(a, i - 1, s, inl, "(", ")");
+            break;
+        case EXPR_INT:
+            cc_str_put(s, "\\int ");
+            if (cc_is(a, i - 1, EXPR_ADD)) cc_tex_group(a, i - 1, s, inl, "(", ")");
+            else cc_tex(a, i - 1, s, 0, inl);
+            cc_str_put(s, " \\, d");
+            cc_tex_name(s, cc_sym(a, i));
+            break;
+        case EXPR_GAUSS: // E[z ~ N(0, q)](f)
+            cc_str_put(s, "\\mathbb{E}_{");
+            cc_tex_name(s, cc_sym(a, i));
+            cc_str_put(s, " \\sim \\mathcal{N}(0,\\, ");
+            cc_tex(a, expr_start(a, i - 1) - 1, s, 0, true);
+            cc_str_put(s, ")}");
+            cc_tex_group(a, i - 1, s, inl, "[", "]");
+            break;
+        case EXPR_BLADE: { // e_{12}, or e_{1,10} when an index is outside 0..9
+            int first = a->ga_dim ? a->ga_first : 1;
+            bool digits = true;
+            for (uint32_t k = 0; k < 32; k++)
+                if (((e->ctx >> k) & 1) && (first + (int)k < 0 || first + (int)k > 9)) digits = false;
+            cc_str_put(s, "e_{");
+            bool sep = false;
+            for (uint32_t k = 0; k < 32; k++) {
+                if (!((e->ctx >> k) & 1)) continue;
+                char buf[16];
+                snprintf(buf, sizeof(buf), "%s%d", (sep && !digits) ? "," : "", first + (int)k);
+                cc_str_put(s, buf);
+                sep = true;
+            }
+            cc_str_put(s, "}");
+            break;
+        }
+        case EXPR_MATRIX: {
+            ExprIndex* ent = cc_entries(a, i);
+            uint32_t r = cc_rows(a, i), c = cc_cols(a, i);
+            cc_str_put(s, "\\begin{pmatrix}");
+            for (uint32_t k = 0; k < r * c; k++) {
+                cc_str_put(s, k == 0 ? " " : k % c ? " & " : " \\\\ ");
+                cc_tex(a, ent[k], s, 0, inl);
+            }
+            cc_str_put(s, " \\end{pmatrix}");
+            free(ent);
+            break;
+        }
+        default:
+            cc_str_put(s, "\\text{?}");
+    }
+}
+
+char* expr_to_latex(const ExprArena* a, ExprIndex idx) {
+    CcStr s = {NULL, 0, 0};
+    cc_str_put(&s, "");
+    if (idx == INVALID_INDEX || idx >= a->used) cc_str_put(&s, "\\mathrm{null}");
+    else cc_tex(a, idx, &s, 0, false);
+    return s.data;
 }
 
 #endif // CYMCALC_IMPLEMENTATION

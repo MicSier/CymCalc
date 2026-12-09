@@ -142,7 +142,7 @@ exp(-theta/2 e12) e1 ~(...)      -> ((cos(theta/2)^2 - sin(theta/2)^2) e1 + 2 co
 See `examples/geometric_algebra.c`.
 
 # Coming from Mathematica
-`examples/rsrg_ising.c` ports a Mathematica notebook cell by cell: a real-space renormalization of the 1D Ising chain, from the decimation and the solved recursion relations down to the heat capacity. The pieces it uses:
+The notebook `rsrg_ising.ipynb` in [RG](https://github.com/MicSier/RG) ports a Mathematica notebook cell by cell, in C with [HJKernel](https://github.com/MicSier/HJKernel): a real-space renormalization of the 1D Ising chain, from the decimation and the solved recursion relations down to the heat capacity. The pieces it uses:
 
 | Mathematica | cymcalc |
 |---|---|
@@ -191,4 +191,29 @@ The new functions are `tanh`, `erf`, `asin`, `acos`, `relu`, `step` and `delta`,
 | `FindRoot[e == 0, {q, lo, hi}]` | `expr_nsolve` |
 | `Erf`, `Tanh`, `ArcSin`, `Ramp`, `HeavisideTheta`, `DiracDelta`, `Pi` | `FUNC_ERF`, `FUNC_TANH`, `FUNC_ASIN`, `FUNC_RELU`, `FUNC_STEP`, `FUNC_DELTA`, `expr_pi` |
 
-Other operations: `expr_simplify`, `expr_expand`, `expr_compare` (the canonical order), `expr_differentiate`, `expr_integrate`, `expr_substitute`, `expr_eval_numeric`, `expr_equal`, `expr_print`, `expr_to_string`, `expr_print_tree` and `expr_print_stack`. `expr_differentiate` and `expr_integrate` return `INVALID_INDEX` and leave the stack unchanged when no rule applies. See `examples/` for more.
+# LaTeX output
+`expr_to_latex` writes an expression the way you would typeset it by hand. It changes the notation, not the expression: terms and factors keep their order and nothing is simplified.
+```
+(x + (y * -1))                   x - y
+(-1/2 * x * (y ^ -2))            -\frac{x}{2 y^{2}}
+((1 + x) ^ -1/2)                 \frac{1}{\sqrt{1 + x}}
+exp((-1/2 * (x ^ 2)))            e^{-x^{2}/2}
+(sin(x) ^ 2)                     \sin^{2}(x)
+(x1 + T_c + sigma_w + eps)       x_{1} + T_{c} + \sigma_{w} + \mathit{eps}
+```
+- A negative term turns `+` into `-`. The numbers of a product become one coefficient, and factors with a negative exponent go under a fraction bar, except powers of matrices and blades: `M^{-1}`, `\frac{1}{2} e_{12}`.
+- Exponents write fractions with a slash: `x^{3/2}`, `e^{x/(2 y)}`.
+- Brackets appear only where they are needed, and grow (`\left( \right)`) around fractions.
+- In symbol names, a Greek letter name becomes its command, trailing digits or what follows `_` become a subscript, and longer names are set as one word. A name that starts with a backslash is LaTeX already: `expr_symbol(&a, "\\hbar")`.
+
+The string has no math delimiters, so it can go inside a larger formula; the caller frees it. HJKernel's `hj_latex` wants `$$ ... $$` around it:
+```c
+char *t = expr_to_latex(&a, e), *m = malloc(strlen(t) + 5);
+sprintf(m, "$$%s$$", t);
+hj_latex(m);
+free(m);
+free(t);
+```
+See `examples/latex.c` for every form.
+
+Other operations: `expr_simplify`, `expr_expand`, `expr_compare` (the canonical order), `expr_differentiate`, `expr_integrate`, `expr_substitute`, `expr_eval_numeric`, `expr_equal`, `expr_print`, `expr_to_string`, `expr_to_latex`, `expr_print_tree` and `expr_print_stack`. `expr_differentiate` and `expr_integrate` return `INVALID_INDEX` and leave the stack unchanged when no rule applies. See `examples/` for more.
