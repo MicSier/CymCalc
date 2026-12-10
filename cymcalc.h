@@ -273,6 +273,24 @@ ExprIndex expr_expectation(ExprArena* arena, ExprIndex f, const char* var, ExprI
 ExprIndex expr_expectation2(ExprArena* arena, ExprIndex f, const char* z1, const char* z2,
                             ExprIndex q11, ExprIndex q12, ExprIndex q22);
 
+// Moments and cumulants. A sequence c_0, ..., c_n is the column vector of the
+// coefficients of an exponential generating function sum_k c_k t^k / k!: the
+// moments m_k = E[X^k] of M(t) = E[exp(t X)], the cumulants kappa_k of
+// K(t) = log M(t). Results are expanded.
+//   expr_egf_coeffs:           [f(0), f'(0), ..., f^(n)(0)] for f a function of
+//                              var; INVALID_INDEX if a derivative has no rule.
+//   expr_moments_to_cumulants: K = log M, with kappa_0 = log m_0 and
+//                              kappa_n = (m_n - sum_{k<n} C(n-1,k-1) kappa_k m_{n-k}) / m_0.
+//   expr_cumulants_to_moments: M = exp K, with m_0 = exp kappa_0 and
+//                              m_n = sum_{k=1}^n C(n-1,k-1) kappa_k m_{n-k}.
+//   expr_hermite:              the Wick power :x^n: for variance q (the Hermite
+//                              polynomial q^(n/2) He_n(x/sqrt(q))), from
+//                              :x^(n+1): = x :x^n: - n q :x^(n-1):.
+ExprIndex expr_egf_coeffs(ExprArena* arena, ExprIndex f, const char* var, uint32_t n);
+ExprIndex expr_moments_to_cumulants(ExprArena* arena, ExprIndex m);
+ExprIndex expr_cumulants_to_moments(ExprArena* arena, ExprIndex kappa);
+ExprIndex expr_hermite(ExprArena* arena, uint32_t n, ExprIndex x, ExprIndex q);
+
 // Substitute symbol -> number.
 ExprIndex expr_substitute(ExprArena* arena, ExprIndex e, const char* symbol, const char* value_str);
 // Replace symbols by expressions (like Mathematica's /.). expr_replace_all
@@ -3531,6 +3549,118 @@ ExprIndex expr_expectation2(ExprArena* a, ExprIndex f, const char* z1, const cha
     cc_push_node(a, EXPR_GAUSS, cc_new_sym(a, z2));
     root = cc_push_node(a, EXPR_GAUSS, cc_new_sym(a, z1));
     return cc_finish(a, mark, cc_simplify(a, root));
+}
+
+//-----------------------------------------------
+// Moments and cumulants
+//-----------------------------------------------
+
+static ExprIndex cc_matrix_arg(ExprArena* a, ExprIndex M, const char* who);
+static uint32_t cc_vector_len(const ExprArena* a, ExprIndex v, const char* who);
+
+// Pushes the number sign * C(n, k).
+static ExprIndex cc_push_binom(ExprArena* a, unsigned long n, unsigned long k, int sign) {
+    uint32_t slot = cc_new_num(a);
+    mpq_ptr q = cc_numslot(a, slot);
+    mpz_bin_uiui(mpq_numref(q), n, k);
+    if (sign < 0) mpq_neg(q, q);
+    return cc_push_node(a, EXPR_NUMBER, slot);
+}
+
+ExprIndex expr_egf_coeffs(ExprArena* a, ExprIndex f, const char* var, uint32_t n) {
+    if (f == INVALID_INDEX) return INVALID_INDEX;
+    if (n >= 0xFFFFu) cc_die("expr_egf_coeffs: n must be below 65535");
+    size_t mark = expr_mark(a);
+    ExprIndex d = cc_simplify(a, f);
+    if (cc_is(a, d, EXPR_MATRIX)) cc_die("expr_egf_coeffs: expected a scalar");
+    ExprIndex* c = (ExprIndex*)cc_alloc((size_t)n + 1, sizeof(ExprIndex));
+    for (uint32_t k = 0; k <= n; k++) {
+        if (k > 0) d = expr_simplify(a, expr_differentiate(a, d, var));
+        ExprIndex zero = cc_push_num_si(a, 0, 1);
+        ExprIndex at0 = d == INVALID_INDEX ? INVALID_INDEX : cc_replace(a, d, &var, &zero, 1);
+        c[k] = expr_expand(a, at0);
+        if (c[k] == INVALID_INDEX) {
+            free(c);
+            expr_reset(a, mark);
+            return INVALID_INDEX;
+        }
+    }
+    for (uint32_t k = 0; k <= n; k++) expr_copy(a, c[k]);
+    free(c);
+    return cc_finish(a, mark, cc_push_node(a, EXPR_MATRIX, CC_MAT_CTX(n + 1, 1)));
+}
+
+// Both directions of M = exp K on EGF coefficients, from M' = K' M:
+//     m_j = sum_{k=1}^{j} C(j-1, k-1) kappa_k m_{j-k}.
+// Towards cumulants the k = j term, kappa_j m_0, is solved for.
+static ExprIndex cc_egf_convert(ExprArena* a, ExprIndex v, bool to_cumulants, const char* who) {
+    size_t mark = expr_mark(a);
+    ExprIndex s = cc_matrix_arg(a, v, who);
+    uint32_t n = cc_vector_len(a, s, who) - 1;
+    ExprIndex* in = cc_entries(a, s);
+    ExprIndex* out = (ExprIndex*)cc_alloc((size_t)n + 1, sizeof(ExprIndex));
+    expr_copy(a, in[0]);
+    out[0] = cc_simplify(a, cc_push_node(a, EXPR_FUNC, to_cumulants ? FUNC_LOG : FUNC_EXP));
+    const ExprIndex* m = to_cumulants ? in : out;
+    const ExprIndex* kappa = to_cumulants ? out : in;
+    for (uint32_t j = 1; j <= n; j++) {
+        uint32_t terms = 0;
+        if (to_cumulants) {
+            expr_copy(a, in[j]);
+            terms++;
+        }
+        uint32_t kmax = to_cumulants ? j - 1 : j;
+        for (uint32_t k = 1; k <= kmax; k++) {
+            cc_push_binom(a, j - 1, k - 1, to_cumulants ? -1 : 1);
+            expr_copy(a, kappa[k]);
+            expr_copy(a, m[j - k]);
+            cc_push_node(a, EXPR_MUL, 3);
+            terms++;
+        }
+        ExprIndex sum = terms == 1 ? a->used - 1 : cc_push_node(a, EXPR_ADD, terms);
+        if (to_cumulants) { // divide by m_0
+            expr_copy(a, m[0]);
+            cc_push_num_si(a, -1, 1);
+            cc_push_node(a, EXPR_POW, 0);
+            sum = cc_push_node(a, EXPR_MUL, 2);
+        }
+        out[j] = expr_expand(a, sum);
+    }
+    for (uint32_t j = 0; j <= n; j++) expr_copy(a, out[j]);
+    free(in);
+    free(out);
+    return cc_finish(a, mark, cc_push_node(a, EXPR_MATRIX, CC_MAT_CTX(n + 1, 1)));
+}
+
+ExprIndex expr_moments_to_cumulants(ExprArena* a, ExprIndex m) {
+    if (m == INVALID_INDEX) return INVALID_INDEX;
+    return cc_egf_convert(a, m, true, "expr_moments_to_cumulants");
+}
+
+ExprIndex expr_cumulants_to_moments(ExprArena* a, ExprIndex kappa) {
+    if (kappa == INVALID_INDEX) return INVALID_INDEX;
+    return cc_egf_convert(a, kappa, false, "expr_cumulants_to_moments");
+}
+
+ExprIndex expr_hermite(ExprArena* a, uint32_t n, ExprIndex x, ExprIndex q) {
+    if (x == INVALID_INDEX || q == INVALID_INDEX) return INVALID_INDEX;
+    size_t mark = expr_mark(a);
+    ExprIndex prev = cc_push_num_si(a, 1, 1); // :x^0:
+    if (n == 0) return cc_finish(a, mark, prev);
+    ExprIndex cur = expr_expand(a, x);        // :x^1:
+    for (uint32_t k = 1; k < n; k++) {        // :x^(k+1): = x :x^k: - k q :x^(k-1):
+        expr_copy(a, x);
+        expr_copy(a, cur);
+        cc_push_node(a, EXPR_MUL, 2);
+        cc_push_num_si(a, -(long)k, 1);
+        expr_copy(a, q);
+        expr_copy(a, prev);
+        cc_push_node(a, EXPR_MUL, 3);
+        ExprIndex next = expr_expand(a, cc_push_node(a, EXPR_ADD, 2));
+        prev = cur;
+        cur = next;
+    }
+    return cc_finish(a, mark, cur);
 }
 
 //-----------------------------------------------

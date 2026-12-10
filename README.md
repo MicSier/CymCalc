@@ -191,6 +191,32 @@ The new functions are `tanh`, `erf`, `asin`, `acos`, `relu`, `step` and `delta`,
 | `FindRoot[e == 0, {q, lo, hi}]` | `expr_nsolve` |
 | `Erf`, `Tanh`, `ArcSin`, `Ramp`, `HeavisideTheta`, `DiracDelta`, `Pi` | `FUNC_ERF`, `FUNC_TANH`, `FUNC_ASIN`, `FUNC_RELU`, `FUNC_STEP`, `FUNC_DELTA`, `expr_pi` |
 
+# Moments and cumulants
+A sequence `c_0, ..., c_n` is a column vector, read as the coefficients of an exponential generating function `sum_k c_k t^k / k!`. The moments `m_k = E[X^k]` are those of `M(t) = E[exp(t X)]`, the cumulants `kappa_k` those of `K(t) = log M(t)`. Results are expanded.
+
+- `expr_egf_coeffs(arena, f, "u", n)` pushes `[f(0); f'(0); ...; f^(n)(0)]`. On a cumulant function `psi(u)` it gives the cumulants, on `exp(psi(u))` the moments. It returns `INVALID_INDEX` when a derivative has no rule.
+- `expr_moments_to_cumulants` and `expr_cumulants_to_moments` convert one sequence into the other with `m_n = sum_{k=1}^n C(n-1, k-1) kappa_k m_{n-k}`, which is `M' = K' M` read coefficient by coefficient. Entries may be symbols, so the conversion writes out the Bell-polynomial formulas themselves. `m_0` may be any expression, and `kappa_0 = log m_0`.
+- `expr_hermite(arena, n, x, q)` pushes the Wick power `:x^n:` for variance `q`, from `:x^(n+1): = x :x^n: - n q :x^(n-1):`. With `q = 1` it is the probabilists' Hermite polynomial `He_n(x)`.
+
+```c
+// psi(u) = -(1/nu) log(1 - th nu u - sg^2 nu u^2 / 2), the Variance Gamma cumulant function
+ExprIndex k = expr_egf_coeffs(&a, psi, "u", 4);   // [0; th; (sg^2 + nu th^2); ...]
+ExprIndex m = expr_cumulants_to_moments(&a, k);   // [1; th; (sg^2 + th^2 + nu th^2); ...]
+```
+```
+m_4 from cumulants      ((k1 ^ 4) + (6 * (k1 ^ 2) * k2) + (3 * (k2 ^ 2)) + (4 * k1 * k3) + k4)
+kappa_3 from moments    ((2 * (m1 ^ 3)) + (-3 * m1 * m2) + m3)
+:z^4: for variance q    ((3 * (q ^ 2)) + (-6 * q * (z ^ 2)) + (z ^ 4))
+```
+`examples/cumulants.c` derives the cumulants of the Poisson, Gamma, Variance Gamma and Merton jump-diffusion laws from their cumulant functions, and checks Merton's jump cumulants against `expr_expectation`. It also round-trips eight symbolic moments, shows that a Gaussian has no cumulants past the second, checks `E[:z^m: :z^n:] = delta_mn n! q^n` and writes out the Gram–Charlier coefficients `E[He_n(Z)]` of a standardised law.
+
+| Mathematica | cymcalc |
+|---|---|
+| `Table[D[f, {u, k}] /. u -> 0, {k, 0, n}]` | `expr_egf_coeffs(a, f, "u", n)` |
+| `MomentConvert[Cumulant[n], "Moment"]` | `expr_moments_to_cumulants` |
+| `MomentConvert[Moment[n], "Cumulant"]` | `expr_cumulants_to_moments` |
+| `2^(-n/2) HermiteH[n, x/Sqrt[2]]` | `expr_hermite(a, n, x, 1)` |
+
 # LaTeX output
 `expr_to_latex` writes an expression the way you would typeset it by hand. It changes the notation, not the expression: terms and factors keep their order and nothing is simplified.
 ```

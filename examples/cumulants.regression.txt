@@ -1,0 +1,122 @@
+----------------------------------------------------
+ Cumulants from the cumulant function psi(u)
+----------------------------------------------------
+psi_Poisson = (lam * (exp(u) + -1))
+  kappa_1 = lam
+  kappa_2 = lam
+  kappa_3 = lam
+  kappa_4 = lam
+  kappa_5 = lam
+  kappa_6 = lam
+check Poisson kappa_1 = lam: ok
+check Poisson kappa_2 = lam: ok
+check Poisson kappa_3 = lam: ok
+check Poisson kappa_4 = lam: ok
+check Poisson kappa_5 = lam: ok
+check Poisson kappa_6 = lam: ok
+psi_Gamma = (-1 * s * log((1 + (-1 * th * u))))
+  kappa_1 = (s * th)
+  kappa_2 = (s * (th ^ 2))
+  kappa_3 = (2 * s * (th ^ 3))
+  kappa_4 = (6 * s * (th ^ 4))
+  kappa_5 = (24 * s * (th ^ 5))
+  kappa_6 = (120 * s * (th ^ 6))
+check Gamma kappa_1 = 0! s th^1: ok
+check Gamma kappa_2 = 1! s th^2: ok
+check Gamma kappa_3 = 2! s th^3: ok
+check Gamma kappa_4 = 3! s th^4: ok
+check Gamma kappa_5 = 4! s th^5: ok
+check Gamma kappa_6 = 5! s th^6: ok
+psi_VG = (log((1 + (-1 * th * nu * u) + (-1/2 * (sg ^ 2) * nu * (u ^ 2)))) * -1 * (nu ^ -1))
+  kappa_1 = th
+  kappa_2 = ((sg ^ 2) + (nu * (th ^ 2)))
+  kappa_3 = ((3 * nu * (sg ^ 2) * th) + (2 * (nu ^ 2) * (th ^ 3)))
+  kappa_4 = ((3 * nu * (sg ^ 4)) + (12 * (nu ^ 2) * (sg ^ 2) * (th ^ 2)) + (6 * (nu ^ 3) * (th ^ 4)))
+check VG kappa_2 = sg^2 + nu th^2: ok
+check VG kappa_3 = 3 nu sg^2 th + 2 nu^2 th^3: ok
+check VG kappa_4 = 3 nu sg^4 + 12 nu^2 sg^2 th^2 + 6 nu^3 th^4: ok
+moments of the VG law:
+  m_1 = th
+  m_2 = ((sg ^ 2) + (th ^ 2) + (nu * (th ^ 2)))
+  m_3 = ((3 * (sg ^ 2) * th) + (3 * nu * (sg ^ 2) * th) + (th ^ 3) + (3 * nu * (th ^ 3)) + (2 * (nu ^ 2) * (th ^ 3)))
+  m_4 = ((3 * (sg ^ 4)) + (3 * nu * (sg ^ 4)) + (6 * (sg ^ 2) * (th ^ 2)) + (18 * nu * (sg ^ 2) * (th ^ 2)) + (12 * (nu ^ 2) * (sg ^ 2) * (th ^ 2)) + (th ^ 4) + (6 * nu * (th ^ 4)) + (11 * (nu ^ 2) * (th ^ 4)) + (6 * (nu ^ 3) * (th ^ 4)))
+check VG cumulants of exp(psi)'s moments = derivatives of psi: ok
+psi_Merton = ((mu * u) + (1/2 * (sg ^ 2) * (u ^ 2)) + (lam * (exp(((mJ * u) + (1/2 * qJ * (u ^ 2)))) + -1)))
+  kappa_1 = ((lam * mJ) + mu)
+  kappa_2 = ((lam * (mJ ^ 2)) + (lam * qJ) + (sg ^ 2))
+  kappa_3 = ((lam * (mJ ^ 3)) + (3 * lam * mJ * qJ))
+  kappa_4 = ((lam * (mJ ^ 4)) + (6 * lam * (mJ ^ 2) * qJ) + (3 * lam * (qJ ^ 2)))
+  kappa_5 = ((lam * (mJ ^ 5)) + (10 * lam * (mJ ^ 3) * qJ) + (15 * lam * mJ * (qJ ^ 2)))
+  kappa_6 = ((lam * (mJ ^ 6)) + (15 * lam * (mJ ^ 4) * qJ) + (45 * lam * (mJ ^ 2) * (qJ ^ 2)) + (15 * lam * (qJ ^ 3)))
+check Merton kappa_1 = mu + lam mJ: ok
+check Merton kappa_2 = sg^2 + lam (mJ^2 + qJ): ok
+check Merton kappa_3 = lam E[J^3]: ok
+check Merton kappa_4 = lam E[J^4]: ok
+check Merton kappa_5 = lam E[J^5]: ok
+check Merton kappa_6 = lam E[J^6]: ok
+
+----------------------------------------------------
+ Moments and cumulants are exp and log of one EGF
+----------------------------------------------------
+moments in terms of cumulants (kappa_0 = 0):
+  m_0 = 1
+  m_1 = k1
+  m_2 = ((k1 ^ 2) + k2)
+  m_3 = ((k1 ^ 3) + (3 * k1 * k2) + k3)
+  m_4 = ((k1 ^ 4) + (6 * (k1 ^ 2) * k2) + (3 * (k2 ^ 2)) + (4 * k1 * k3) + k4)
+check m_4 = k4 + 4 k3 k1 + 3 k2^2 + 6 k2 k1^2 + k1^4: ok
+cumulants in terms of moments (m_0 = 1):
+  kappa_1 = m1
+  kappa_2 = ((-1 * (m1 ^ 2)) + m2)
+  kappa_3 = ((2 * (m1 ^ 3)) + (-3 * m1 * m2) + m3)
+  kappa_4 = ((-6 * (m1 ^ 4)) + (12 * (m1 ^ 2) * m2) + (-3 * (m2 ^ 2)) + (-4 * m1 * m3) + m4)
+  kappa_5 = ((24 * (m1 ^ 5)) + (-60 * (m1 ^ 3) * m2) + (30 * m1 * (m2 ^ 2)) + (20 * (m1 ^ 2) * m3) + (-10 * m2 * m3) + (-5 * m1 * m4) + m5)
+  kappa_6 = ((-120 * (m1 ^ 6)) + (360 * (m1 ^ 4) * m2) + (-270 * (m1 ^ 2) * (m2 ^ 2)) + (30 * (m2 ^ 3)) + (-120 * (m1 ^ 3) * m3) + (120 * m1 * m2 * m3) + (-10 * (m3 ^ 2)) + (30 * (m1 ^ 2) * m4) + (-15 * m2 * m4) + (-6 * m1 * m5) + m6)
+  kappa_7 = ((720 * (m1 ^ 7)) + (-2520 * (m1 ^ 5) * m2) + (2520 * (m1 ^ 3) * (m2 ^ 2)) + (-630 * m1 * (m2 ^ 3)) + (840 * (m1 ^ 4) * m3) + (-1260 * (m1 ^ 2) * m2 * m3) + (210 * (m2 ^ 2) * m3) + (140 * m1 * (m3 ^ 2)) + (-210 * (m1 ^ 3) * m4) + (210 * m1 * m2 * m4) + (-35 * m3 * m4) + (42 * (m1 ^ 2) * m5) + (-21 * m2 * m5) + (-7 * m1 * m6) + m7)
+  kappa_8 = ((-5040 * (m1 ^ 8)) + (20160 * (m1 ^ 6) * m2) + (-25200 * (m1 ^ 4) * (m2 ^ 2)) + (10080 * (m1 ^ 2) * (m2 ^ 3)) + (-630 * (m2 ^ 4)) + (-6720 * (m1 ^ 5) * m3) + (13440 * (m1 ^ 3) * m2 * m3) + (-5040 * m1 * (m2 ^ 2) * m3) + (-1680 * (m1 ^ 2) * (m3 ^ 2)) + (560 * m2 * (m3 ^ 2)) + (1680 * (m1 ^ 4) * m4) + (-2520 * (m1 ^ 2) * m2 * m4) + (420 * (m2 ^ 2) * m4) + (560 * m1 * m3 * m4) + (-35 * (m4 ^ 2)) + (-336 * (m1 ^ 3) * m5) + (336 * m1 * m2 * m5) + (-56 * m3 * m5) + (56 * (m1 ^ 2) * m6) + (-28 * m2 * m6) + (-8 * m1 * m7) + m8)
+check kappa_3 = m3 - 3 m2 m1 + 2 m1^3: ok
+check round trip m_0 .. m_8 -> cumulants -> moments: ok
+
+----------------------------------------------------
+ Gaussian laws: only kappa_1 and kappa_2 survive
+----------------------------------------------------
+  kappa_1 = mu
+  kappa_2 = q
+  kappa_3 = 0
+  kappa_4 = 0
+  kappa_5 = 0
+  kappa_6 = 0
+  kappa_7 = 0
+  kappa_8 = 0
+check Gaussian kappa_1 = mu: ok
+check Gaussian kappa_2 = q: ok
+check Gaussian kappa_3 = 0: ok
+check Gaussian kappa_4 = 0: ok
+check Gaussian kappa_5 = 0: ok
+check Gaussian kappa_6 = 0: ok
+check Gaussian kappa_7 = 0: ok
+check Gaussian kappa_8 = 0: ok
+
+----------------------------------------------------
+ Wick powers :z^n: for z ~ N(0, q)
+----------------------------------------------------
+:z^0: = 1
+:z^1: = z
+:z^2: = ((-1 * q) + (z ^ 2))
+:z^3: = ((-3 * q * z) + (z ^ 3))
+:z^4: = ((3 * (q ^ 2)) + (-6 * q * (z ^ 2)) + (z ^ 4))
+:z^5: = ((15 * (q ^ 2) * z) + (-10 * q * (z ^ 3)) + (z ^ 5))
+:z^6: = ((-15 * (q ^ 3)) + (45 * (q ^ 2) * (z ^ 2)) + (-15 * q * (z ^ 4)) + (z ^ 6))
+check E[:z^m: :z^n:] = delta_mn n! q^n for m, n <= 6: ok
+
+----------------------------------------------------
+ Gram-Charlier coefficients of a standardised law
+----------------------------------------------------
+c_n = E[He_n(Z)]:
+  c_3 = k3
+  c_4 = k4
+  c_5 = k5
+  c_6 = ((10 * (k3 ^ 2)) + k6)
+check E[He_6(Z)] = k6 + 10 k3^2: ok
+
+35 checks, 0 failed
