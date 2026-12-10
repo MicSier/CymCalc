@@ -17,7 +17,7 @@ int main(int argc, char **argv) {
     const char *extension_exec = ".a";
     const char *compare_util = "diff";
 #endif
-    const char *regression_files[REGRESSION_COUNT] = {"number_arithmetic","symbol_and_number_arithmetic","calculus","evaluation","stack_operations","linear_algebra","geometric_algebra","rsrg_ising","mean_field_rg"};
+    const char *regression_files[REGRESSION_COUNT] = {"number_arithmetic","symbol_and_number_arithmetic","calculus","evaluation","stack_operations","linear_algebra","geometric_algebra","mean_field_rg","latex"};
     const char *regression_str = ".regression";
     const char *output_str = ".output";
     const char *err_str = ".err";

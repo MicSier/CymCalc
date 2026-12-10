@@ -1,6 +1,7 @@
 // Signal propagation through a deep network at infinite width, read as a
-// renormalization group in depth: the continuous-activation analogue of
-// rsrg_ising.c, with the trace over spins replaced by Gaussian expectations.
+// renormalization group in depth: the continuous-activation analogue of the
+// Ising chain in rsrg_ising.ipynb (github.com/MicSier/RG), with the trace
+// over spins replaced by Gaussian expectations.
 //
 // Pre-activations of layer l are Gaussian, z ~ N(0, q), and one layer is one
 // RG step of the kernel:

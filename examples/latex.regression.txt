@@ -1,0 +1,143 @@
+--------------------------------------------
+ Example: LaTeX output
+--------------------------------------------
+
+-- sums: a negative term turns + into -
+(x + (y * -1))
+    x - y
+(x * -1)
+    -x
+(3 + x + (-2 * y))
+    3 + x - 2 y
+(x + -1/2)
+    x - \frac{1}{2}
+(x + ((a + b) * -1))
+    x - (a + b)
+((a + b) * -1)
+    -(a + b)
+(a + (b + c))
+    a + b + c
+(3 + x + y)
+    3 + x + y
+
+-- products and quotients
+(3/2 * y)
+    \frac{3 y}{2}
+(x * (y ^ -1))
+    \frac{x}{y}
+((1 + x) * ((2 * y) ^ -1))
+    \frac{1 + x}{2 y}
+(2 * (1 + x))
+    2 (1 + x)
+(-1/2 * x * (y ^ -2))
+    -\frac{x}{2 y^{2}}
+(2 * x * 3)
+    6 x
+(x * (2 ^ y))
+    x \cdot 2^{y}
+((a + b) * (c + d))
+    (a + b) (c + d)
+(x * ((2 * x) ^ -1))
+    \frac{x}{2 x}
+(x * (1/2 ^ -1))
+    \frac{x}{\frac{1}{2}}
+
+-- powers and roots
+(x ^ 2)
+    x^{2}
+(x ^ 1/2)
+    \sqrt{x}
+(x ^ 1/3)
+    \sqrt[3]{x}
+(x ^ 3/2)
+    x^{3/2}
+(x ^ -1)
+    \frac{1}{x}
+((1 + x) ^ -1/2)
+    \frac{1}{\sqrt{1 + x}}
+(x ^ (-1 * n))
+    \frac{1}{x^{n}}
+((x ^ 2) ^ 3)
+    (x^{2})^{3}
+(-1 ^ n)
+    (-1)^{n}
+(1/2 ^ n)
+    \left(\frac{1}{2}\right)^{n}
+((2 ^ (1 + x)) ^ -1)
+    \frac{1}{2^{1 + x}}
+(sin(x) ^ 2)
+    \sin^{2}(x)
+(exp(x) ^ 2)
+    (e^{x})^{2}
+exp((-1/2 * (x ^ 2)))
+    e^{-x^{2}/2}
+((x * (y ^ -1)) ^ (1 * (n ^ -1)))
+    \left(\frac{x}{y}\right)^{1/n}
+
+-- functions
+sin(x)
+    \sin(x)
+cos(x)
+    \cos(x)
+exp(x)
+    e^{x}
+log(x)
+    \log(x)
+tanh(x)
+    \tanh(x)
+erf(x)
+    \operatorname{erf}(x)
+asin(x)
+    \arcsin(x)
+acos(x)
+    \arccos(x)
+relu(x)
+    \operatorname{relu}(x)
+step(x)
+    \Theta(x)
+delta(x)
+    \delta(x)
+sin((x * (2 ^ -1)))
+    \sin\left(\frac{x}{2}\right)
+tanh((x * -1))
+    \tanh(-x)
+((T ^ -2) * (1 + ((tanh((T ^ -1)) ^ 2) * -1)))
+    \frac{1 - \tanh^{2}\left(\frac{1}{T}\right)}{T^{2}}
+
+-- names
+(alpha * theta * Omega)
+    \alpha \theta \Omega
+(x1 + x_12 + T_c + sigma_w)
+    x_{1} + x_{12} + T_{c} + \sigma_{w}
+(eps * j1 * K')
+    \mathit{eps} j_{1} K'
+(\hbar * \omega * pi)
+    \hbar \omega \pi
+
+-- calculus
+d/dx(((x ^ 3) + sin(x)))
+    \frac{d}{dx}(x^{3} + \sin(x))
+((3 * (x ^ 2)) + cos(x))
+    3 x^{2} + \cos(x)
+∫(((x ^ 3) + sin(x)))dx
+    \int (x^{3} + \sin(x)) \, dx
+((1/4 * (x ^ 4)) + (-1 * cos(x)))
+    \frac{x^{4}}{4} - \cos(x)
+E[z ~ N(0, q)]((erf(z) ^ 2))
+    \mathbb{E}_{z \sim \mathcal{N}(0,\, q)}[\operatorname{erf}^{2}(z)]
+(2 * (pi ^ -1) * asin((2 * q * ((1 + (2 * q)) ^ -1))))
+    \frac{2 \arcsin\left(\frac{2 q}{1 + 2 q}\right)}{\pi}
+
+-- matrices and geometric algebra
+[a, b; c, d]
+    \begin{pmatrix} a & b \\ c & d \end{pmatrix}
+(1/2 * [a, b; c, d])
+    \frac{1}{2} \begin{pmatrix} a & b \\ c & d \end{pmatrix}
+([a, b; c, d] ^ -1)
+    \begin{pmatrix} a & b \\ c & d \end{pmatrix}^{-1}
+[11/18, -2/9, 1/18; -2/9, 4/9, -1/9; 1/18, -1/9, 5/18]
+    \begin{pmatrix} \frac{11}{18} & -\frac{2}{9} & \frac{1}{18} \\ -\frac{2}{9} & \frac{4}{9} & -\frac{1}{9} \\ \frac{1}{18} & -\frac{1}{9} & \frac{5}{18} \end{pmatrix}
+((x * e1) + (-1 * y * e12))
+    x e_{1} - y e_{12}
+(1/2 * e123)
+    \frac{1}{2} e_{123}
