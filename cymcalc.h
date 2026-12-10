@@ -291,6 +291,41 @@ ExprIndex expr_moments_to_cumulants(ExprArena* arena, ExprIndex m);
 ExprIndex expr_cumulants_to_moments(ExprArena* arena, ExprIndex kappa);
 ExprIndex expr_hermite(ExprArena* arena, uint32_t n, ExprIndex x, ExprIndex q);
 
+// Polynomials in the variables vars (a symbol or a vector of symbols).
+//   expr_monomials:  column vector of the monomials of total degree <= n, by
+//                    degree, then by falling powers of the first variable:
+//                    1, x, y, x^2, x y, y^2, ...
+//   expr_poly_coeffs: coefficients of e on a vector of monomials (expanded);
+//                    INVALID_INDEX, with a message, if e has a term that is
+//                    not a basis monomial times a factor free of vars.
+//   expr_degree:     total degree of e in vars; -1 for 0, -2 if e is not a
+//                    polynomial in vars.
+ExprIndex expr_monomials(ExprArena* arena, ExprIndex vars, uint32_t n);
+ExprIndex expr_poly_coeffs(ExprArena* arena, ExprIndex e, ExprIndex vars, ExprIndex basis);
+long expr_degree(ExprArena* arena, ExprIndex e, ExprIndex vars);
+
+// Generators of diffusions dX = A(X) dt + B(X) dW in the variables vars,
+// given the drift A (a vector, or a scalar for one variable) and the
+// diffusion matrix D = B B^T (a matrix, or a scalar), so that B itself, with
+// its square roots, is never needed.
+//   expr_generator:        L f = A . grad f + 1/2 tr(D hess f), expanded.
+//   expr_generator_jumps:  lambda (E[f(var + J)] - f) for jumps J ~ N(mJ, qJ)
+//                          in var at rate lambda, the jump part of L f.
+//   expr_generator_matrix: the matrix G of L on expr_monomials(vars, n):
+//                          column j holds the coefficients of L applied to
+//                          monomial j, so E[p(X_t)] = H(x)^T exp(t G) p for p
+//                          of degree <= n. INVALID_INDEX, with a message, when
+//                          L takes a monomial out of degree <= n (the model is
+//                          not polynomial).
+//   expr_generator_series: sum_{k=0}^K t^k / k! L^k f, the short-time series
+//                          of E[f(X_t) | X_0 = vars], expanded.
+ExprIndex expr_generator(ExprArena* arena, ExprIndex f, ExprIndex vars, ExprIndex A, ExprIndex D);
+ExprIndex expr_generator_jumps(ExprArena* arena, ExprIndex f, const char* var, ExprIndex lambda,
+                               ExprIndex mJ, ExprIndex qJ);
+ExprIndex expr_generator_matrix(ExprArena* arena, ExprIndex vars, ExprIndex A, ExprIndex D, uint32_t n);
+ExprIndex expr_generator_series(ExprArena* arena, ExprIndex f, ExprIndex vars, ExprIndex A, ExprIndex D,
+                                const char* t, uint32_t K);
+
 // Substitute symbol -> number.
 ExprIndex expr_substitute(ExprArena* arena, ExprIndex e, const char* symbol, const char* value_str);
 // Replace symbols by expressions (like Mathematica's /.). expr_replace_all
@@ -4237,6 +4272,425 @@ ExprIndex expr_solve_linear(ExprArena* a, ExprIndex eqs, ExprIndex vars) {
     ExprIndex x = cc_mat_mul2(a, Ai, b);
     if (scalar) x = x - 1; // the single entry
     return cc_finish(a, mark, x);
+}
+
+//-----------------------------------------------
+// Polynomial bases and generators
+//-----------------------------------------------
+
+static void cc_die_who(const char* who, const char* msg) {
+    fprintf(stderr, "cymcalc: %s: %s\n", who, msg);
+    exit(1);
+}
+
+// Index of x in names if x is one of the variables, else -1.
+static int cc_var_index(const ExprArena* a, ExprIndex x, const char** names, uint32_t n) {
+    if (!cc_is(a, x, EXPR_SYMBOL)) return -1;
+    for (uint32_t k = 0; k < n; k++)
+        if (strcmp(cc_sym(a, x), names[k]) == 0) return (int)k;
+    return -1;
+}
+
+// Splits a term of an expanded expression into a monomial in names, whose
+// exponents go to e[], and a coefficient free of names, which is pushed
+// (unsimplified). Returns INVALID_INDEX, pushing nothing, when the term is
+// not of that form.
+static ExprIndex cc_term_split(ExprArena* a, ExprIndex t, const char** names, uint32_t n, long* e) {
+    size_t mark = expr_mark(a);
+    for (uint32_t k = 0; k < n; k++) e[k] = 0;
+    ExprIndex buf[CC_KIDS_INLINE];
+    uint32_t nf = 1;
+    ExprIndex* fs = buf;
+    if (cc_is(a, t, EXPR_MUL)) fs = cc_kids(a, t, &nf, buf);
+    else buf[0] = t;
+    uint32_t ncoef = 0;
+    for (uint32_t k = 0; k < nf; k++) {
+        ExprIndex g = fs[k];
+        int v = cc_var_index(a, g, names, n);
+        long p = 1;
+        if (v < 0 && cc_is(a, g, EXPR_POW) && cc_small_int(a, g - 1, &p) && p >= 1)
+            v = cc_var_index(a, expr_child(a, g, 0), names, n);
+        if (v >= 0) {
+            e[v] += p;
+            continue;
+        }
+        for (uint32_t j = 0; j < n; j++) {
+            if (!cc_free_of(a, g, names[j])) {
+                cc_kids_free(fs, buf);
+                expr_reset(a, mark);
+                return INVALID_INDEX;
+            }
+        }
+        expr_copy(a, g);
+        ncoef++;
+    }
+    cc_kids_free(fs, buf);
+    if (ncoef == 0) return cc_push_num_si(a, 1, 1);
+    return ncoef == 1 ? a->used - 1 : cc_push_node(a, EXPR_MUL, ncoef);
+}
+
+// Terms of an expanded expression x: its operands if it is a sum, x itself
+// otherwise, none for 0. Release with free().
+static ExprIndex* cc_terms(const ExprArena* a, ExprIndex x, uint32_t* nt) {
+    if (cc_is_num_si(a, x, 0)) {
+        *nt = 0;
+        return NULL;
+    }
+    if (cc_is(a, x, EXPR_ADD)) {
+        ExprIndex* t = (ExprIndex*)cc_alloc(expr_arity(a, x), sizeof(ExprIndex));
+        uint32_t n;
+        ExprIndex buf[CC_KIDS_INLINE];
+        ExprIndex* k = cc_kids(a, x, &n, buf);
+        memcpy(t, k, n * sizeof(ExprIndex));
+        cc_kids_free(k, buf);
+        *nt = n;
+        return t;
+    }
+    ExprIndex* t = (ExprIndex*)cc_alloc(1, sizeof(ExprIndex));
+    t[0] = x;
+    *nt = 1;
+    return t;
+}
+
+// Pushes the column vector of monomials of degree <= deg in names, graded,
+// then by falling powers of the earlier variables.
+static ExprIndex cc_monomials(ExprArena* a, const char** names, uint32_t n, uint32_t deg, const char* who) {
+    // C(deg + n, n) monomials
+    mpz_t count;
+    mpz_init(count);
+    mpz_bin_uiui(count, deg + n, n);
+    if (mpz_cmp_ui(count, 0xFFFFu) > 0) cc_die_who(who, "too many monomials for one vector");
+    uint32_t nb = (uint32_t)mpz_get_ui(count);
+    mpz_clear(count);
+    long* e = (long*)cc_alloc(n, sizeof(long));
+    for (uint32_t d = 0; d <= deg; d++) {
+        // compositions of d into n parts, first parts largest first
+        for (uint32_t k = 0; k < n; k++) e[k] = 0;
+        e[0] = (long)d;
+        for (;;) {
+            size_t m = expr_mark(a);
+            uint32_t nf = 0;
+            for (uint32_t k = 0; k < n; k++) {
+                if (e[k] == 0) continue;
+                expr_symbol(a, names[k]);
+                if (e[k] > 1) {
+                    cc_push_num_si(a, e[k], 1);
+                    cc_push_node(a, EXPR_POW, 0);
+                }
+                nf++;
+            }
+            if (nf == 0) cc_push_num_si(a, 1, 1);
+            else if (nf > 1) cc_push_node(a, EXPR_MUL, nf);
+            expr_keep(a, m, cc_simplify(a, a->used - 1));
+            // next composition: move one unit from the last nonzero part before
+            // the final one to its right neighbour, gathering the rest there
+            int j = (int)n - 2;
+            while (j >= 0 && e[j] == 0) j--;
+            if (j < 0) break;
+            e[j]--;
+            long rest = e[n - 1];
+            e[n - 1] = 0;
+            e[j + 1] = rest + 1;
+        }
+    }
+    free(e);
+    return cc_push_node(a, EXPR_MATRIX, CC_MAT_CTX(nb, 1));
+}
+
+// Exponent vectors of a vector of monomials (nb * n longs, row by row).
+static long* cc_basis_exps(ExprArena* a, ExprIndex basis, const char** names, uint32_t n, uint32_t* nb,
+                           const char* who) {
+    ExprIndex B = cc_matrix_arg(a, basis, who);
+    *nb = cc_vector_len(a, B, who);
+    ExprIndex* ent = cc_entries(a, B);
+    long* e = (long*)cc_alloc((size_t)*nb * n, sizeof(long));
+    for (uint32_t j = 0; j < *nb; j++) {
+        size_t m = expr_mark(a);
+        ExprIndex x = expr_expand(a, ent[j]);
+        ExprIndex c = cc_is(a, x, EXPR_ADD) ? INVALID_INDEX : cc_term_split(a, x, names, n, e + (size_t)j * n);
+        if (c == INVALID_INDEX || !cc_is_num_si(a, cc_simplify(a, c), 1))
+            cc_die_who(who, "basis entries must be monomials in the variables");
+        expr_reset(a, m);
+    }
+    free(ent);
+    return e;
+}
+
+// Coefficients of e on the basis with exponents be (nb monomials); pushes a
+// column vector, or returns INVALID_INDEX (leaving scratch for the caller to
+// reset) with the offending term in *bad.
+static ExprIndex cc_basis_coeffs(ExprArena* a, ExprIndex e, const char** names, uint32_t n, const long* be,
+                                uint32_t nb, ExprIndex* bad) {
+    ExprIndex x = expr_expand(a, e);
+    uint32_t nt;
+    ExprIndex* terms = cc_terms(a, x, &nt);
+    ExprIndex* coef = (ExprIndex*)cc_alloc(nt ? nt : 1, sizeof(ExprIndex));
+    uint32_t* slot = (uint32_t*)cc_alloc(nt ? nt : 1, sizeof(uint32_t));
+    long* ex = (long*)cc_alloc(n, sizeof(long));
+    for (uint32_t t = 0; t < nt; t++) {
+        coef[t] = cc_term_split(a, terms[t], names, n, ex);
+        uint32_t j = nb;
+        if (coef[t] != INVALID_INDEX)
+            for (j = 0; j < nb; j++)
+                if (memcmp(be + (size_t)j * n, ex, n * sizeof(long)) == 0) break;
+        if (j == nb) {
+            *bad = terms[t];
+            free(terms);
+            free(coef);
+            free(slot);
+            free(ex);
+            return INVALID_INDEX;
+        }
+        slot[t] = j;
+    }
+    ExprIndex* out = (ExprIndex*)cc_alloc(nb, sizeof(ExprIndex));
+    for (uint32_t j = 0; j < nb; j++) {
+        uint32_t cnt = 0;
+        for (uint32_t t = 0; t < nt; t++)
+            if (slot[t] == j) {
+                expr_copy(a, coef[t]);
+                cnt++;
+            }
+        if (cnt == 0) out[j] = cc_push_num_si(a, 0, 1);
+        else out[j] = expr_expand(a, cnt == 1 ? a->used - 1 : cc_push_node(a, EXPR_ADD, cnt));
+    }
+    for (uint32_t j = 0; j < nb; j++) expr_copy(a, out[j]);
+    free(out);
+    free(terms);
+    free(coef);
+    free(slot);
+    free(ex);
+    return cc_push_node(a, EXPR_MATRIX, CC_MAT_CTX(nb, 1));
+}
+
+ExprIndex expr_monomials(ExprArena* a, ExprIndex vars, uint32_t n) {
+    if (vars == INVALID_INDEX) return INVALID_INDEX;
+    size_t mark = expr_mark(a);
+    uint32_t nv;
+    const char** names = cc_var_names(a, cc_simplify(a, vars), &nv, "expr_monomials");
+    ExprIndex r = cc_monomials(a, names, nv, n, "expr_monomials");
+    free((void*)names);
+    return cc_finish(a, mark, r);
+}
+
+ExprIndex expr_poly_coeffs(ExprArena* a, ExprIndex e, ExprIndex vars, ExprIndex basis) {
+    if (e == INVALID_INDEX || vars == INVALID_INDEX || basis == INVALID_INDEX) return INVALID_INDEX;
+    size_t mark = expr_mark(a);
+    uint32_t nv, nb;
+    const char** names = cc_var_names(a, cc_simplify(a, vars), &nv, "expr_poly_coeffs");
+    long* be = cc_basis_exps(a, basis, names, nv, &nb, "expr_poly_coeffs");
+    ExprIndex bad = INVALID_INDEX;
+    ExprIndex r = cc_basis_coeffs(a, e, names, nv, be, nb, &bad);
+    if (r == INVALID_INDEX) {
+        fprintf(stderr, "cymcalc: expr_poly_coeffs: term ");
+        expr_fprint(stderr, a, bad);
+        fprintf(stderr, " is not on the basis\n");
+    }
+    free(be);
+    free((void*)names);
+    return cc_finish(a, mark, r);
+}
+
+long expr_degree(ExprArena* a, ExprIndex e, ExprIndex vars) {
+    if (e == INVALID_INDEX || vars == INVALID_INDEX) return -2;
+    size_t mark = expr_mark(a);
+    uint32_t nv;
+    const char** names = cc_var_names(a, cc_simplify(a, vars), &nv, "expr_degree");
+    ExprIndex x = expr_expand(a, e);
+    uint32_t nt;
+    ExprIndex* terms = cc_terms(a, x, &nt);
+    long* ex = (long*)cc_alloc(nv, sizeof(long));
+    long deg = -1;
+    for (uint32_t t = 0; t < nt && deg != -2; t++) {
+        if (cc_term_split(a, terms[t], names, nv, ex) == INVALID_INDEX) {
+            deg = -2;
+            break;
+        }
+        long d = 0;
+        for (uint32_t k = 0; k < nv; k++) d += ex[k];
+        if (d > deg) deg = d;
+    }
+    free(ex);
+    free(terms);
+    free((void*)names);
+    expr_reset(a, mark);
+    return deg;
+}
+
+// A model: variable names, drift entries A[i] and diffusion entries D[i*n+j].
+typedef struct {
+    const char** names;
+    uint32_t n;
+    ExprIndex* A;
+    ExprIndex* D;
+} CcModel;
+
+static void cc_model_args(ExprArena* a, ExprIndex vars, ExprIndex A, ExprIndex D, CcModel* m, const char* who) {
+    m->names = cc_var_names(a, cc_simplify(a, vars), &m->n, who);
+    ExprIndex sA = cc_simplify(a, A), sD = cc_simplify(a, D);
+    if (cc_is(a, sA, EXPR_MATRIX)) {
+        if (cc_vector_len(a, sA, who) != m->n) cc_die_who(who, "the drift needs one entry per variable");
+        m->A = cc_entries(a, sA);
+    } else {
+        if (m->n != 1) cc_die_who(who, "the drift must be a vector");
+        m->A = (ExprIndex*)cc_alloc(1, sizeof(ExprIndex));
+        m->A[0] = sA;
+    }
+    if (cc_is(a, sD, EXPR_MATRIX)) {
+        if (cc_rows(a, sD) != m->n || cc_cols(a, sD) != m->n)
+            cc_die_who(who, "the diffusion matrix must be n x n for n variables");
+        m->D = cc_entries(a, sD);
+    } else {
+        if (m->n != 1) cc_die_who(who, "the diffusion matrix must be a matrix");
+        m->D = (ExprIndex*)cc_alloc(1, sizeof(ExprIndex));
+        m->D[0] = sD;
+    }
+}
+
+static void cc_model_free(CcModel* m) {
+    free((void*)m->names);
+    free(m->A);
+    free(m->D);
+}
+
+// L f = A . grad f + 1/2 tr(D hess f), expanded.
+static ExprIndex cc_generator(ExprArena* a, ExprIndex f, const CcModel* m) {
+    size_t mark = expr_mark(a);
+    ExprIndex sf = cc_simplify(a, f);
+    if (cc_is(a, sf, EXPR_MATRIX)) cc_die("expr_generator: expected a scalar function");
+    uint32_t terms = 0;
+    for (uint32_t i = 0; i < m->n; i++) {
+        if (cc_is_num_si(a, m->A[i], 0)) continue;
+        expr_copy(a, m->A[i]);
+        expr_copy(a, sf);
+        cc_push_node(a, EXPR_DIFF, cc_new_sym(a, m->names[i]));
+        cc_push_node(a, EXPR_MUL, 2);
+        terms++;
+    }
+    for (uint32_t i = 0; i < m->n; i++) {
+        for (uint32_t j = 0; j < m->n; j++) {
+            ExprIndex Dij = m->D[(size_t)i * m->n + j];
+            if (cc_is_num_si(a, Dij, 0)) continue;
+            cc_push_num_si(a, 1, 2);
+            expr_copy(a, Dij);
+            expr_copy(a, sf);
+            cc_push_node(a, EXPR_DIFF, cc_new_sym(a, m->names[i]));
+            cc_push_node(a, EXPR_DIFF, cc_new_sym(a, m->names[j]));
+            cc_push_node(a, EXPR_MUL, 3);
+            terms++;
+        }
+    }
+    ExprIndex sum = terms == 0   ? cc_push_num_si(a, 0, 1)
+                    : terms == 1 ? a->used - 1
+                                 : cc_push_node(a, EXPR_ADD, terms);
+    return expr_keep(a, mark, expr_expand(a, sum));
+}
+
+ExprIndex expr_generator(ExprArena* a, ExprIndex f, ExprIndex vars, ExprIndex A, ExprIndex D) {
+    if (f == INVALID_INDEX || vars == INVALID_INDEX || A == INVALID_INDEX || D == INVALID_INDEX)
+        return INVALID_INDEX;
+    size_t mark = expr_mark(a);
+    CcModel m;
+    cc_model_args(a, vars, A, D, &m, "expr_generator");
+    ExprIndex r = cc_generator(a, f, &m);
+    cc_model_free(&m);
+    return cc_finish(a, mark, r);
+}
+
+ExprIndex expr_generator_jumps(ExprArena* a, ExprIndex f, const char* var, ExprIndex lambda, ExprIndex mJ,
+                               ExprIndex qJ) {
+    if (f == INVALID_INDEX || lambda == INVALID_INDEX || mJ == INVALID_INDEX || qJ == INVALID_INDEX)
+        return INVALID_INDEX;
+    static const char* z = "cc_jump_z"; // the jump's Gaussian part, bound by the expectation
+    size_t mark = expr_mark(a);
+    expr_symbol(a, var); // var + mJ + z
+    expr_copy(a, mJ);
+    expr_symbol(a, z);
+    ExprIndex shift = cc_push_node(a, EXPR_ADD, 3);
+    ExprIndex fs = cc_replace(a, f, &var, &shift, 1);
+    ExprIndex Ef = fs == INVALID_INDEX ? INVALID_INDEX : expr_expectation(a, fs, z, qJ);
+    if (Ef == INVALID_INDEX) {
+        expr_reset(a, mark);
+        return INVALID_INDEX;
+    }
+    expr_copy(a, lambda); // lambda (E[f(var + J)] - f)
+    expr_copy(a, Ef);
+    cc_push_num_si(a, -1, 1);
+    expr_copy(a, f);
+    cc_push_node(a, EXPR_MUL, 2);
+    cc_push_node(a, EXPR_ADD, 2);
+    ExprIndex r = cc_push_node(a, EXPR_MUL, 2);
+    return cc_finish(a, mark, expr_expand(a, r));
+}
+
+ExprIndex expr_generator_matrix(ExprArena* a, ExprIndex vars, ExprIndex A, ExprIndex D, uint32_t n) {
+    if (vars == INVALID_INDEX || A == INVALID_INDEX || D == INVALID_INDEX) return INVALID_INDEX;
+    static const char* who = "expr_generator_matrix";
+    size_t mark = expr_mark(a);
+    CcModel m;
+    cc_model_args(a, vars, A, D, &m, who);
+    ExprIndex B = cc_monomials(a, m.names, m.n, n, who);
+    uint32_t nb;
+    long* be = cc_basis_exps(a, B, m.names, m.n, &nb, who);
+    ExprIndex* basis = cc_entries(a, B);
+    ExprIndex** cols = (ExprIndex**)cc_alloc(nb, sizeof(ExprIndex*));
+    uint32_t done = 0;
+    bool ok = true;
+    for (; done < nb; done++) {
+        ExprIndex Lb = cc_generator(a, basis[done], &m);
+        ExprIndex bad = INVALID_INDEX;
+        ExprIndex c = cc_basis_coeffs(a, Lb, m.names, m.n, be, nb, &bad);
+        if (c == INVALID_INDEX) {
+            fprintf(stderr, "cymcalc: %s: L(", who);
+            expr_fprint(stderr, a, basis[done]);
+            fprintf(stderr, ") has the term ");
+            expr_fprint(stderr, a, bad);
+            fprintf(stderr, ", not a polynomial of degree <= %u: the model is not polynomial\n", n);
+            ok = false;
+            break;
+        }
+        cols[done] = cc_entries(a, c);
+    }
+    ExprIndex r = INVALID_INDEX;
+    if (ok) {
+        for (uint32_t i = 0; i < nb; i++)
+            for (uint32_t j = 0; j < nb; j++) expr_copy(a, cols[j][i]);
+        r = cc_push_node(a, EXPR_MATRIX, CC_MAT_CTX(nb, nb));
+    }
+    for (uint32_t j = 0; j < done; j++) free(cols[j]);
+    free(cols);
+    free(basis);
+    free(be);
+    cc_model_free(&m);
+    return cc_finish(a, mark, r);
+}
+
+ExprIndex expr_generator_series(ExprArena* a, ExprIndex f, ExprIndex vars, ExprIndex A, ExprIndex D,
+                                const char* t, uint32_t K) {
+    if (f == INVALID_INDEX || vars == INVALID_INDEX || A == INVALID_INDEX || D == INVALID_INDEX)
+        return INVALID_INDEX;
+    size_t mark = expr_mark(a);
+    CcModel m;
+    cc_model_args(a, vars, A, D, &m, "expr_generator_series");
+    ExprIndex* terms = (ExprIndex*)cc_alloc((size_t)K + 1, sizeof(ExprIndex));
+    ExprIndex Lk = expr_expand(a, f);
+    terms[0] = Lk;
+    for (uint32_t k = 1; k <= K; k++) {
+        Lk = cc_generator(a, Lk, &m);
+        uint32_t slot = cc_new_num(a); // t^k / k! L^k f
+        mpz_fac_ui(mpq_denref(cc_numslot(a, slot)), k);
+        mpz_set_ui(mpq_numref(cc_numslot(a, slot)), 1);
+        cc_push_node(a, EXPR_NUMBER, slot);
+        expr_symbol(a, t);
+        cc_push_num_si(a, (long)k, 1);
+        cc_push_node(a, EXPR_POW, 0);
+        expr_copy(a, Lk);
+        terms[k] = cc_push_node(a, EXPR_MUL, 3);
+    }
+    ExprIndex sum = cc_push_op(a, EXPR_ADD, K + 1, terms, K + 1);
+    free(terms);
+    cc_model_free(&m);
+    return cc_finish(a, mark, expr_expand(a, sum));
 }
 
 //-----------------------------------------------
