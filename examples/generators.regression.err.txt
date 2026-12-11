@@ -1,0 +1,1 @@
+cymcalc: expr_generator_matrix: L((F ^ 2)) has the term ((F ^ 2) * (al ^ 2)), not a polynomial of degree <= 2: the model is not polynomial

@@ -217,6 +217,38 @@ kappa_3 from moments    ((2 * (m1 ^ 3)) + (-3 * m1 * m2) + m3)
 | `MomentConvert[Moment[n], "Cumulant"]` | `expr_cumulants_to_moments` |
 | `2^(-n/2) HermiteH[n, x/Sqrt[2]]` | `expr_hermite(a, n, x, 1)` |
 
+# Generators of diffusions
+For `dX = A(X) dt + B(X) dW` in the variables `vars` (a symbol or a vector of symbols), give the drift `A` (a vector, or a scalar for one variable) and the diffusion matrix `D = B B^T` (a matrix, or a scalar). `B` itself is never needed, so its square roots never appear: CIR's `sigma sqrt(x)` enters as `D = sigma^2 x`.
+
+- `expr_generator(arena, f, vars, A, D)` pushes `L f = A . grad f + 1/2 tr(D hess f)`, expanded.
+- `expr_generator_jumps(arena, f, "x", lambda, mJ, qJ)` pushes the jump part `lambda (E[f(x + J)] - f)` for jumps `J ~ N(mJ, qJ)` in `x` at rate `lambda`, through `expr_expectation`. Added to `expr_generator`, it gives the generator of a jump-diffusion.
+- `expr_generator_matrix(arena, vars, A, D, n)` pushes the matrix `G` of `L` on `expr_monomials(vars, n)`. Column `j` holds the coefficients of `L` applied to monomial `j`, so that `E[p(X_t) | X_0 = x] = H(x)^T exp(t G) p` for every polynomial `p` of degree `<= n`. When `L` raises a degree, the model is not polynomial: it returns `INVALID_INDEX` and names the term on stderr.
+- `expr_generator_series(arena, f, vars, A, D, "t", K)` pushes `sum_{k<=K} t^k/k! L^k f`, the short-time series of `E[f(X_t) | X_0 = vars]`.
+
+Three helpers do the polynomial bookkeeping. `expr_monomials(arena, vars, n)` lists the monomials of degree `<= n` by degree, then by falling powers of the first variable: `1, x, y, x^2, x y, y^2, ...`. `expr_poly_coeffs(arena, e, vars, basis)` reads coefficients on such a list, and `expr_degree(arena, e, vars)` gives the total degree (`-1` for 0, `-2` if `e` is not a polynomial in `vars`).
+
+```c
+// CIR: dX = (alpha - beta X) dt + sigma sqrt(X) dW
+ExprIndex x = expr_symbol(&a, "x");
+expr_symbol(&a, "alpha"); expr_number(&a, "-1"); expr_symbol(&a, "beta"); expr_symbol(&a, "x");
+expr_mul(&a, 3);
+ExprIndex A = expr_add(&a, 2);                                  // alpha - beta x
+expr_symbol(&a, "sigma"); expr_number(&a, "2"); expr_pow(&a); expr_symbol(&a, "x");
+ExprIndex D = expr_mul(&a, 2);                                  // sigma^2 x
+ExprIndex G = expr_generator_matrix(&a, x, A, D, 3);
+ExprIndex m = expr_generator_series(&a, x, x, A, D, "t", 2);   // E[X_t] for small t
+```
+```
+G   [0, alpha, 0, 0; 0, (-1 * beta), ((2 * alpha) + (sigma ^ 2)), 0; 0, 0, (-2 * beta), ((3 * alpha) + (3 * (sigma ^ 2))); 0, 0, 0, (-3 * beta)]
+m   ((alpha * t) + (-1/2 * alpha * beta * (t ^ 2)) + x + (-1 * beta * t * x) + (1/2 * (beta ^ 2) * (t ^ 2) * x))
+```
+`examples/generators.c` builds the generators of CIR, CIR with `Y = int X dt` (for bond prices), GBM, Heston and SABR. It checks GBM's diagonal matrix and the 153 x 153 matrix of CIR with `Y` at degree 16, which has 408 nonzero entries. Heston and normal SABR are accepted and lognormal SABR is refused. For Merton's jump-diffusion it checks `L x^n = sum_k C(n, k) kappa_k x^(n-k)`, with the cumulants from `expr_egf_coeffs`. Last, it checks CIR's short-time series of `E[X_t]` against the Taylor series of the exact mean.
+
+| Mathematica | cymcalc |
+|---|---|
+| `CoefficientRules[e, {x, y}]` | `expr_poly_coeffs(a, e, vars, expr_monomials(a, vars, n))` |
+| `Exponent[e /. {x -> s x, y -> s y}, s]` | `expr_degree(a, e, vars)` |
+
 # LaTeX output
 `expr_to_latex` writes an expression the way you would typeset it by hand. It changes the notation, not the expression: terms and factors keep their order and nothing is simplified.
 ```
