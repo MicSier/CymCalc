@@ -23,6 +23,9 @@ gcc nob.c -o nob.a
 ./nob.a record   # re-record the regression baselines
 ```
 
+# Notebooks
+[notebooks/](notebooks/README.md) has Jupyter notebooks that walk through the examples cell by cell, with typeset output, tables and plots, for the C kernel of [HJKernel](https://github.com/MicSier/HJKernel).
+
 # How it works
 Expressions are not trees of pointers. They live on a stack (`ExprArena`) in postfix, reverse Polish, order: every operator node comes right after its operands. An expression is a contiguous slice of the stack, identified by the index of its root, which is the last node of the slice.
 
